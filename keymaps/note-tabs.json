@@ -1,0 +1,8 @@
+{
+  "body": {
+    "ctrl-tab": "note-tabs:open-next-tab",
+    "ctrl-shift-tab": "note-tabs:open-prev-tab",
+    "ctrl-shift-t": "note-tabs:reopen-closed-tab",
+    "ctrl-shift-w": "note-tabs:close-current-tab"
+  }
+}

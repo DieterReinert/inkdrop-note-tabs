@@ -1,0 +1,25 @@
+{
+  "menu": [
+    {
+      "label": "Navigate",
+      "submenu": [
+        {
+          "label": "Next Tab",
+          "command": "note-tabs:open-next-tab"
+        },
+        {
+          "label": "Previous Tab",
+          "command": "note-tabs:open-prev-tab"
+        },
+        {
+          "label": "Reopen Closed Tab",
+          "command": "note-tabs:reopen-closed-tab"
+        },
+        {
+          "label": "Close Current Tab",
+          "command": "note-tabs:close-current-tab"
+        }
+      ]
+    }
+  ]
+}

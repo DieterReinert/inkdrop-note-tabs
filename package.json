@@ -1,0 +1,48 @@
+{
+  "name": "note-tabs",
+  "main": "./lib/index.js",
+  "version": "0.1.0",
+  "description": "Browser-like note tabs for Inkdrop",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DieterReinert/inkdrop-note-tabs.git"
+  },
+  "homepage": "https://github.com/DieterReinert/inkdrop-note-tabs#readme",
+  "bugs": {
+    "url": "https://github.com/DieterReinert/inkdrop-note-tabs/issues"
+  },
+  "author": "Dieter Reinert",
+  "keywords": [
+    "tabs",
+    "notes",
+    "editor"
+  ],
+  "license": "MIT",
+  "files": [
+    "lib",
+    "styles",
+    "menus",
+    "keymaps",
+    "assets",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "lint": "eslint .",
+    "build": "tsc",
+    "prepublishOnly": "npm run lint && npm run build"
+  },
+  "engines": {
+    "inkdrop": "^6.x"
+  },
+  "devDependencies": {
+    "@codemirror/view": "^6.41.0",
+    "@inkdropapp/types": "^0.0.3",
+    "@types/node": "^25.6.0",
+    "@types/react": "^19.2.14",
+    "eslint": "^10.2.0",
+    "eslint-config-prettier": "^10.1.8",
+    "prettier": "^3.8.2",
+    "typescript": "^6.0.2"
+  }
+}
