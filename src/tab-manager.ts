@@ -1,806 +1,673 @@
-import { Buffer } from 'node:buffer'
-import { EditorView, type ViewUpdate } from '@codemirror/view'
+import { Transaction, type Text } from '@codemirror/state'
+import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view'
 import type {
   EditorCommands,
   EditorViewMode,
+  Environment,
   EnvironmentCommands,
   MDECommands
 } from '@inkdropapp/types'
-import { SessionStore } from './session-store.js'
-import type {
-  NoteTab,
-  NoteTabsSnapshot,
-  PersistedTab,
-  TabSelection
-} from './types.js'
+import type { NoteTabsCommands } from './commands.js'
+import { SessionStore, type Storage } from './session-store.js'
+import { Tabs, clampSelection, dirty } from './tabs.js'
+import type { ManagerConfig, NoteTabsSnapshot, NoteTab } from './types.js'
 
-const DEFAULT_SNAPSHOT: NoteTabsSnapshot = {
-  tabs: [],
-  activeTabId: null,
-  canReopenClosedTab: false,
-  isRestoring: true
+export function readConfig(env: Environment): ManagerConfig {
+  const get = (key: string): unknown => env.config.get(`note-tabs.${key}`)
+  function integer(key: string, minimum: number, fallback: number) {
+    const n = get(key)
+    return typeof n === 'number' && Number.isSafeInteger(n)
+      ? Math.max(minimum, n)
+      : fallback
+  }
+  return {
+    maxTabs: integer('maxTabs', 1, 12),
+    maxClosedTabs: integer('maxClosedTabs', 0, 10),
+    maxPersistedDraftBytes: integer('maxPersistedDraftBytes', 1024, 1048576),
+    persistDirtyDrafts: get('persistDirtyDrafts') !== false,
+    restorePreviousSession: get('restorePreviousSession') !== false
+  }
 }
 
-const DEFAULT_VIEW_MODE: EditorViewMode = 'edit'
-
-interface StoreSnapshot {
-  noteId: string | null
-  title: string
-  bookId: string | null
-  savedBody: string
-  viewMode: EditorViewMode
-  savingNoteId: string | null
+function readStore(env: Environment) {
+  const { editingNote: note, editor = {} } = env.store.getState()
+  const id: string | null =
+    typeof note?._id === 'string' && note._id && typeof note.body === 'string'
+      ? note._id
+      : null
+  return {
+    id,
+    title: typeof note?.title === 'string' ? note.title : 'Untitled',
+    body: String(note?.body ?? ''),
+    revision: typeof note?._rev === 'string' ? note._rev : null,
+    bookId: typeof note?.bookId === 'string' ? note.bookId : null,
+    viewMode: (editor.viewMode ?? 'edit') as EditorViewMode,
+    saving: editor.savingNoteId as string | undefined,
+    opening: editor.openingNoteId as string | undefined,
+    changed: !!editor.changed,
+    error: editor.lastError,
+    readOnly: !!(editor.readOnly || editor.revisionLocked)
+  }
 }
 
-interface ManagerConfig {
-  maxTabs: number
-  maxClosedTabs: number
-  maxPersistedDraftBytes: number
-  persistDirtyDrafts: boolean
-  restorePreviousSession: boolean
-}
-
-interface PendingActivation {
-  noteId: string
-  focusEditor: boolean
-}
-
-type Listener = () => void
-
-let tabManager: TabManager | null = null
+type Selection = ReturnType<typeof readStore>
+type Subscription = { dispose(): void }
+type Commands = EnvironmentCommands &
+  EditorCommands &
+  MDECommands &
+  NoteTabsCommands
 
 export class TabManager {
-  private readonly listeners = new Set<Listener>()
-  private readonly warnedForLargeDrafts = new Set<string>()
-  private readonly dispatchEnvironment =
-    inkdrop.commands.getDispatch<EnvironmentCommands>(document.body)
-  private readonly dispatchEditor =
-    inkdrop.commands.getDispatch<EditorCommands>(document.body)
-  private readonly dispatchMde =
-    inkdrop.commands.getDispatch<MDECommands>(document.body)
+  private readonly listeners = new Set<() => void>()
+  private readonly subscriptions: Subscription[] = []
+  private readonly warnings = new Set<string>()
+  private readonly changedDuringLoad = new Set<string>()
+  private readonly state: Tabs
+  private readonly session: SessionStore
+  private current: Selection
+  private snapshot: NoteTabsSnapshot = {
+    tabs: [],
+    activeTabId: null,
+    canReopenClosedTab: false,
+    isRestoring: true
+  }
+  private owner?: { view: EditorView; id: string; doc: Text }
+  private outgoing?: { view: EditorView; doc: Text }
+  private saving?: { id: string; body: string; edited?: string }
+  private requested?: string
+  private closingNote = false
+  private focus?: string
+  private applying = false
+  private interacted = false
+  private stopped = false
+  private restoring = true
+  private quitting = false
+  private installed = false
+  private readonly extension = [
+    EditorView.updateListener.of(update => this.onUpdate(update)),
+    // Inkdrop reuses the EditorView. setState rebuilds view plugins without
+    // an update transaction or another onEditorLoad event.
+    ViewPlugin.define(view => {
+      this.deferBind(view)
+      return {}
+    })
+  ]
+  readonly dispatch
+  ready = Promise.resolve()
 
-  private sessionStore: SessionStore | null = null
-  private extension: ReturnType<typeof EditorView.updateListener.of> | null = null
-  private tabs: NoteTab[] = []
-  private closedTabs: NoteTab[] = []
-  private activeTabId: string | null = null
-  private snapshot: NoteTabsSnapshot = DEFAULT_SNAPSHOT
-  private prevStoreSnapshot: StoreSnapshot | null = null
-  private pendingActivation: PendingActivation | null = null
+  constructor(
+    private env: Environment,
+    storage: Storage
+  ) {
+    this.state = new Tabs(readConfig(env))
+    this.current = readStore(env)
+    this.dispatch = env.commands.getDispatch<Commands>(document.body)
+    this.session = new SessionStore(storage, reason => this.warn(reason))
+  }
 
-  private editorLoadSub: { dispose(): void } | null = null
-  private editorUnloadSub: { dispose(): void } | null = null
-  private appQuitSub: { dispose(): void } | null = null
-  private storeUnsubscribe: (() => void) | null = null
-
-  private isApplyingDraft = false
-  private isRestoring = true
-  private persistenceErrorShown = false
+  add(subscription: Subscription) {
+    this.subscriptions.push(subscription)
+  }
 
   activate() {
-    this.sessionStore = new SessionStore(this.handlePersistenceError)
-    this.extension = EditorView.updateListener.of(this.handleEditorUpdate)
-    this.prevStoreSnapshot = this.getStoreSnapshot()
-
-    this.editorLoadSub = inkdrop.onEditorLoad(this.extendEditor)
-    this.editorUnloadSub = inkdrop.onEditorUnload(this.handleEditorUnload)
-    this.appQuitSub = inkdrop.onAppQuit(this.handleAppQuit)
-    this.storeUnsubscribe = inkdrop.store.subscribe(this.handleStoreChange)
-
-    if (inkdrop.getActiveEditor()) {
-      this.extendEditor()
+    const env = this.env
+    if (this.current.id) this.open(this.current)
+    this.add(env.onEditorLoad(this.onLoad))
+    this.add(
+      env.onEditorUnload(() => {
+        this.owner = this.outgoing = undefined
+      })
+    )
+    this.add(
+      env.onAppQuit(() => {
+        this.quitting = true
+        return this.restoring
+          ? this.ready.then(() => this.session.flush())
+          : this.session.flush()
+      })
+    )
+    this.add({ dispose: env.store.subscribe(this.onStore) })
+    this.add(env.localDB.onNoteChange(this.onNoteChange))
+    for (const key of Object.keys(this.state.config)) {
+      this.add(env.config.onDidChange(`note-tabs.${key}`, this.configure))
     }
+    const view = env.getActiveEditor()
+    if (view) this.onLoad(view)
+    this.loadSession()
+  }
 
-    void this.restoreTabs()
+  private loadSession() {
+    this.restoring = true
+    this.ready = this.restore().catch(() => {
+      this.session.cancel()
+      this.restoring = false
+      this.warn(
+        'Note Tabs could not finish restoring. Reload the plugin before continuing.'
+      )
+    })
   }
 
   deactivate() {
-    this.captureCurrentEditorState()
-    this.unextendEditor()
-
-    if (this.editorLoadSub) {
-      this.editorLoadSub.dispose()
-      this.editorLoadSub = null
+    this.stopped = true
+    this.owner = this.outgoing = undefined
+    this.listeners.clear()
+    const closing = this.session.dispose(this.ready)
+    for (const sub of this.subscriptions.reverse()) {
+      try {
+        sub.dispose()
+      } catch {
+        this.warn('Note Tabs could not finish cleanup. Reload Inkdrop.')
+      }
     }
-
-    if (this.editorUnloadSub) {
-      this.editorUnloadSub.dispose()
-      this.editorUnloadSub = null
-    }
-
-    if (this.appQuitSub) {
-      this.appQuitSub.dispose()
-      this.appQuitSub = null
-    }
-
-    if (this.storeUnsubscribe) {
-      this.storeUnsubscribe()
-      this.storeUnsubscribe = null
-    }
-
-    if (this.sessionStore) {
-      void this.sessionStore.dispose()
-    }
+    this.subscriptions.length = 0
+    return closing
   }
 
-  subscribe(listener: Listener) {
+  subscribe = (listener: () => void) => {
     this.listeners.add(listener)
     return () => {
       this.listeners.delete(listener)
     }
   }
+  getSnapshot = () => this.snapshot
 
-  getSnapshot(): NoteTabsSnapshot {
-    return this.snapshot
+  private warn(reason: string) {
+    if (this.warnings.has(reason)) return
+    this.warnings.add(reason)
+    this.env.notifications.addError(reason, { dismissable: true })
   }
 
-  activateTab(noteId: string, opts?: { focusEditor?: boolean; pushState?: boolean }) {
-    const tab = this.findTab(noteId)
-    if (!tab) return
+  private configure = () => {
+    if (this.stopped) return
+    const wasEnabled = this.state.config.restorePreviousSession
+    this.state.configure(readConfig(this.env))
+    if (!this.state.config.restorePreviousSession) this.session.cancel()
+    else if (!wasEnabled && !this.restoring) this.loadSession()
+    this.changed()
+  }
 
-    const current = this.getStoreSnapshot()
-    if (current.noteId) {
-      this.captureCurrentEditorState(current.noteId, current)
+  private changed() {
+    const { tabs, closedTabs, activeTabId } = this.state
+    this.snapshot = {
+      tabs: tabs.map(t => ({ ...t })),
+      activeTabId,
+      canReopenClosedTab: closedTabs.length > 0,
+      isRestoring: this.restoring
     }
+    for (const listener of this.listeners) listener()
+    this.persist()
+  }
 
-    this.pendingActivation = {
-      noteId,
-      focusEditor: opts?.focusEditor ?? true
+  private persist() {
+    if (
+      this.restoring ||
+      !this.state.config.restorePreviousSession ||
+      this.env.isMainWindow === false
+    )
+      return
+    this.session.scheduleSave(() =>
+      this.state.serialize(() =>
+        this.warn(
+          'A draft exceeds the Note Tabs size limit. Save it before reloading or quitting.'
+        )
+      )
+    )
+  }
+
+  private async restore() {
+    const state = this.state
+    const session =
+      this.env.isMainWindow === false || !state.config.restorePreviousSession
+        ? null
+        : await this.session.load()
+    const resume = state.config.restorePreviousSession && session
+    if (this.stopped && !this.interacted) return
+    if (resume) {
+      // A cursor event can bind the initial view before the draft arrives.
+      this.owner = undefined
+      if (this.interacted) {
+        state.merge(resume, this.changedDuringLoad)
+      } else {
+        state.restore(resume)
+        if (!state.activeTabId) this.open(this.current)
+        else if (state.activeTabId === this.current.id) {
+          const viewMode = state.find(state.activeTabId)!.viewMode
+          this.open({ ...this.current, viewMode })
+          if (!this.quitting && viewMode !== this.current.viewMode) {
+            const commands = {
+              edit: 'view:show-editor',
+              preview: 'view:show-preview',
+              sideBySide: 'view:show-side-by-side'
+            } as const
+            this.dispatch(commands[viewMode])
+          }
+        }
+      }
     }
+    this.changedDuringLoad.clear()
+    this.restoring = false
+    this.changed()
+    if (this.stopped || this.quitting) return
+    if (
+      !this.interacted &&
+      state.activeTabId &&
+      state.activeTabId !== this.current.id
+    ) {
+      this.activateTab(state.activeTabId, false)
+    } else this.bindEditor()
+  }
 
-    this.dispatchEnvironment('core:open-note', {
-      noteId,
+  activateTab(id: string, focus = true) {
+    const tab = this.state.find(id)
+    if (!tab || this.stopped) return
+    this.interacted = true
+    this.focus = focus ? id : undefined
+    if (
+      id === this.current.id &&
+      !this.requested &&
+      !this.current.opening &&
+      !this.closingNote
+    ) {
+      this.bindEditor()
+      return
+    }
+    this.closingNote = false
+    this.requested = id
+    this.dispatch('core:open-note', {
+      noteId: id,
       selectInNoteListBar: true,
-      pushState: opts?.pushState ?? false,
+      pushState: false,
       viewMode: tab.viewMode
     })
   }
 
-  closeCurrentTab() {
-    if (!this.activeTabId) return
-    this.closeTab(this.activeTabId)
+  openRelativeTab(offset: number) {
+    const id = this.state.relative(
+      offset,
+      this.requested ?? this.state.activeTabId
+    )
+    if (id) this.activateTab(id, false)
   }
 
-  closeTab(noteId: string) {
-    const index = this.tabs.findIndex(tab => tab.noteId === noteId)
-    if (index < 0) return
+  closeCurrentTab() {
+    const id = this.state.activeTabId
+    if (id) this.closeTab(id)
+  }
 
-    const current = this.getStoreSnapshot()
-    if (current.noteId === noteId) {
-      this.captureCurrentEditorState(noteId, current)
+  closeTab(id: string) {
+    if (!this.state.find(id) || this.stopped) return
+    const navigate = this.state.activeTabId === id || this.requested === id
+    this.interacted = true
+    if (this.restoring) this.changedDuringLoad.add(id)
+    this.state.close(id)
+    this.changed()
+    if (!navigate) return
+    if (this.state.activeTabId) this.activateTab(this.state.activeTabId, false)
+    else {
+      this.requested = undefined
+      this.closingNote = true
+      this.dispatch('core:close-note')
     }
-
-    const [closedTab] = this.tabs.splice(index, 1)
-    this.pushClosedTab(cloneTab(closedTab))
-
-    const wasActive = this.activeTabId === noteId
-    const nextTab = wasActive
-      ? this.tabs[index] ?? this.tabs[index - 1] ?? null
-      : null
-
-    if (wasActive) {
-      this.activeTabId = nextTab ? nextTab.noteId : null
-    }
-
-    this.emitChange()
-    this.persistSession()
-
-    if (!wasActive) return
-
-    if (nextTab) {
-      this.activateTab(nextTab.noteId, { focusEditor: false, pushState: false })
-      return
-    }
-
-    this.pendingActivation = null
-    this.dispatchEnvironment('core:close-note')
   }
 
   reopenClosedTab() {
-    const closedTab = this.closedTabs.shift()
-    if (!closedTab) return
+    const tab = this.state.reopen()
+    if (!tab) return
+    this.changed()
+    this.activateTab(tab.noteId, false)
+  }
 
-    const existing = this.findTab(closedTab.noteId)
-    if (existing) {
-      this.emitChange()
-      this.activateTab(existing.noteId, { focusEditor: false, pushState: false })
-      return
+  private open(current: Selection) {
+    const { id, title, bookId, viewMode, body } = current
+    if (!id) return
+    const previous =
+      this.state.find(id) ?? this.state.closedTabs.find(t => t.noteId === id)
+    if (
+      previous &&
+      dirty(previous) &&
+      (previous.unverified || previous.savedBody !== body) &&
+      previous.draftBody !== body
+    )
+      this.conflict()
+    const tab = this.state.open({
+      noteId: id,
+      title,
+      bookId,
+      viewMode,
+      savedBody: body
+    })
+    if (current.changed && !current.opening && !previous) {
+      this.interacted = true
+      // Late activation: the Redux body can already be an unsaved edit.
+      this.captureExisting(tab, current)
     }
-
-    this.tabs.push(cloneTab(closedTab))
-    this.trimTabs(closedTab.noteId)
-    this.emitChange()
-    this.persistSession()
-    this.activateTab(closedTab.noteId, { focusEditor: false, pushState: false })
   }
 
-  openRelativeTab(offset: number) {
-    if (this.tabs.length < 2 || !this.activeTabId) return
-
-    const currentIndex = this.tabs.findIndex(tab => tab.noteId === this.activeTabId)
-    if (currentIndex < 0) return
-
-    const nextIndex = (currentIndex + offset + this.tabs.length) % this.tabs.length
-    const nextTab = this.tabs[nextIndex]
-    if (!nextTab) return
-
-    this.activateTab(nextTab.noteId, { focusEditor: false, pushState: false })
+  private captureExisting(tab: NoteTab, { body, revision }: Selection) {
+    const id = tab.noteId
+    tab.unverified = true
+    tab.draftBody = body
+    const db = this.env.localDB.notes
+    if (!db) return
+    void db
+      .get(id)
+      .then(saved => {
+        if (
+          this.stopped ||
+          !tab.unverified ||
+          saved?._id !== id ||
+          typeof saved.body !== 'string'
+        )
+          return
+        if (this.state.find(id) !== tab && !this.state.closedTabs.includes(tab))
+          return
+        if (revision && revision !== saved._rev) {
+          this.state.protect(tab, true)
+          this.conflict()
+          this.changed()
+          return
+        }
+        delete tab.unverified
+        tab.savedBody = saved.body
+        const latest = tab.draftBody ?? body
+        tab.draftBody = latest === saved.body ? null : latest
+        this.changed()
+      })
+      .catch(() => {
+        if (!this.stopped)
+          this.warn(
+            'Save the current note before reloading. Note Tabs could not verify its saved version.'
+          )
+      })
   }
 
-  private async restoreTabs() {
-    const config = this.getConfig()
-    if (config.restorePreviousSession) {
-      const session = await this.sessionStore?.load()
-      if (session && session.tabs.length > 0) {
-        this.tabs = session.tabs.map(deserializeTab)
-        this.closedTabs = session.closedTabs.map(deserializeTab)
-        if (!config.persistDirtyDrafts) {
-          for (const tab of [...this.tabs, ...this.closedTabs]) {
-            tab.draftBody = null
-          }
-        }
-        this.trimTabs()
-        this.activeTabId =
-          session.activeTabId && this.findTab(session.activeTabId)
-            ? session.activeTabId
-            : this.tabs[0]?.noteId ?? null
-        this.isRestoring = false
-        this.emitChange()
+  private conflict() {
+    this.warn(
+      'The saved note changed. Note Tabs kept your earlier draft separately. Check session.json recovery before reloading.'
+    )
+  }
 
-        const current = this.getStoreSnapshot()
-        if (this.activeTabId) {
-          if (current.noteId === this.activeTabId) {
-            this.syncTabFromStore(current)
-            this.pendingActivation = {
-              noteId: this.activeTabId,
-              focusEditor: false
-            }
-            this.tryRestorePendingTab()
-          } else {
-            this.activateTab(this.activeTabId, {
-              focusEditor: false,
-              pushState: false
-            })
-          }
-        }
+  private onNoteChange = ({ id, doc, deleted }: Record<string, unknown>) => {
+    if (this.stopped || typeof id !== 'string') return
+    if (deleted && this.restoring) {
+      this.interacted = true
+      this.changedDuringLoad.add(id)
+    }
+    const tab =
+      this.state.find(id) ?? this.state.closedTabs.find(t => t.noteId === id)
+    if (!tab) return
+    if (deleted) {
+      const active = this.state.activeTabId === id
+      if (dirty(tab)) this.conflict()
+      this.state.remove(id)
+      this.changed()
+      if (active && this.state.activeTabId)
+        this.activateTab(this.state.activeTabId, false)
+    } else if (
+      doc &&
+      typeof doc === 'object' &&
+      '_id' in doc &&
+      doc._id === id &&
+      'body' in doc &&
+      typeof doc.body === 'string'
+    ) {
+      if (this.saving?.id === id && this.saving.body === doc.body)
+        this.completeSave()
+      else if (tab.draftBody === doc.body) this.state.saved(id, doc.body)
+      else if (dirty(tab) && tab.savedBody !== doc.body) {
+        this.state.protect(tab, true)
+        this.conflict()
+      } else if (!dirty(tab)) tab.savedBody = doc.body
+      if ('title' in doc && typeof doc.title === 'string') tab.title = doc.title
+      if ('bookId' in doc && typeof doc.bookId === 'string')
+        tab.bookId = doc.bookId
+      this.changed()
+    }
+  }
+
+  private completeSave() {
+    if (!this.saving) return
+    const { id, body, edited } = this.saving
+    this.saving = undefined
+    this.state.saved(id, body)
+    // The user may have evicted the edited tab while its older save was pending.
+    const archived = this.state.recovery.find(
+      t => t.noteId === id && t.draftBody === edited && !t.conflict
+    )
+    if (archived) {
+      archived.savedBody = body
+      delete archived.unverified
+    }
+  }
+
+  private onStore = () => {
+    if (this.stopped || this.quitting) return
+    const prev = this.current,
+      next = readStore(this.env)
+    this.current = next
+    if (prev.saving !== next.saving) {
+      if (this.saving && !next.error) {
+        this.completeSave()
+        this.changed()
+      }
+      this.saving = undefined
+      if (next.saving && next.id === next.saving) {
+        this.saving = { id: next.id, body: next.body }
+      }
+    }
+    if (next.error && !next.opening && prev.opening === this.requested) {
+      const id = this.requested
+      this.requested = undefined
+      // Only Inkdrop's identified missing-note failure is a deletion. A
+      // failed sync, old revision or another request's error is not evidence.
+      if (
+        id &&
+        next.error.cause?.status === 404 &&
+        next.error.debugInfo?.noteId === id &&
+        !next.error.debugInfo.revision
+      ) {
+        this.onNoteChange({ id, deleted: true })
         return
       }
     }
-
-    this.isRestoring = false
-    this.ensureTabForSnapshot(this.getStoreSnapshot())
-    this.emitChange()
-    this.persistSession()
-  }
-
-  private handleStoreChange = () => {
-    const next = this.getStoreSnapshot()
-    const prev = this.prevStoreSnapshot
-    const didNoteChange = !prev || prev.noteId !== next.noteId
-
-    if (prev?.noteId && didNoteChange) {
-      this.captureCurrentEditorState(prev.noteId, prev)
-    }
-
-    if (prev?.savingNoteId && !next.savingNoteId) {
-      this.handleSaveCompleted(prev.savingNoteId, next)
-    }
-
-    if (prev?.noteId && !next.noteId) {
-      this.handleNoteClosed(prev.noteId)
-      this.prevStoreSnapshot = next
-      return
-    }
-
-    if (
-      !prev ||
-      didNoteChange ||
-      prev.title !== next.title ||
-      prev.bookId !== next.bookId ||
-      prev.viewMode !== next.viewMode ||
-      prev.savedBody !== next.savedBody
-    ) {
-      this.ensureTabForSnapshot(next)
-      this.syncTabFromStore(next, { syncSavedBody: didNoteChange })
-    }
-
-    if (
-      didNoteChange &&
-      next.noteId &&
-      this.pendingActivation?.noteId !== next.noteId
-    ) {
-      const nextTab = this.findTab(next.noteId)
-      if (nextTab && (isDirtyTab(nextTab) || nextTab.selection)) {
-        this.pendingActivation = {
-          noteId: next.noteId,
-          focusEditor: false
-        }
+    if (prev.id !== next.id) {
+      this.interacted = true
+      this.closingNote = false
+      const view = this.env.getActiveEditor()
+      this.outgoing =
+        view && prev.id ? { view, doc: view.state.doc } : undefined
+      this.owner = undefined
+      this.requested = undefined
+      if (next.id) this.open(next)
+      else if (prev.id && this.state.find(prev.id)) {
+        if (this.restoring) this.changedDuringLoad.add(prev.id)
+        this.state.close(prev.id)
+        if (this.state.activeTabId)
+          this.activateTab(this.state.activeTabId, false)
       }
-    }
-
-    this.prevStoreSnapshot = next
-    this.tryRestorePendingTab()
-  }
-
-  private handleEditorUpdate = (update: ViewUpdate) => {
-    if (this.isApplyingDraft || !this.activeTabId) return
-    if (!update.docChanged && !update.selectionSet) return
-
-    const tab = this.findTab(this.activeTabId)
-    if (!tab) return
-
-    let didChangeDirtyState = false
-
-    if (update.docChanged) {
-      const body = update.state.doc.toString()
-      const dirty = body !== tab.savedBody
-      const nextDraftBody = dirty ? body : null
-      didChangeDirtyState = nextDraftBody !== tab.draftBody
-      tab.draftBody = nextDraftBody
-    }
-
-    if (update.selectionSet) {
-      tab.selection = {
-        anchor: update.state.selection.main.anchor,
-        head: update.state.selection.main.head
-      }
-    }
-
-    if (didChangeDirtyState) {
-      this.emitChange()
-    }
-
-    if (update.docChanged) {
-      this.persistSession()
-    }
-  }
-
-  private handleEditorUnload = () => {
-    this.captureCurrentEditorState()
-  }
-
-  private handleAppQuit = () => {
-    this.captureCurrentEditorState()
-    void this.sessionStore?.flush()
-  }
-
-  private extendEditor = () => {
-    if (!this.extension) return
-    this.dispatchMde('editor:add-extension', {
-      extension: this.extension
-    })
-    this.tryRestorePendingTab()
-  }
-
-  private unextendEditor = () => {
-    if (!this.extension) return
-    this.dispatchMde('editor:remove-extension', {
-      extension: this.extension
-    })
-  }
-
-  private tryRestorePendingTab() {
-    if (!this.pendingActivation) return
-
-    const current = this.getStoreSnapshot()
-    if (!current.noteId || current.noteId !== this.pendingActivation.noteId) return
-
-    const tab = this.findTab(current.noteId)
-    if (!tab) {
-      this.pendingActivation = null
-      return
-    }
-
-    const view = getEditorView()
-    if (!view) return
-
-    const targetBody = tab.draftBody ?? current.savedBody
-    const currentBody = view.state.doc.toString()
-    const selection = clampSelection(tab.selection, targetBody.length)
-
-    this.isApplyingDraft = true
-    try {
-      if (currentBody !== targetBody) {
-        view.dispatch({
-          changes: {
-            from: 0,
-            to: view.state.doc.length,
-            insert: targetBody
-          }
+      this.changed()
+    } else if (next.id) {
+      const tab = this.state.find(next.id)
+      if (!tab) return
+      if (
+        prev.title !== next.title ||
+        prev.bookId !== next.bookId ||
+        prev.viewMode !== next.viewMode
+      ) {
+        Object.assign(tab, {
+          title: next.title,
+          bookId: next.bookId,
+          viewMode: next.viewMode
         })
+        this.changed()
       }
+      if (
+        prev.body !== next.body &&
+        !next.changed &&
+        (!dirty(tab) || prev.revision !== next.revision) &&
+        next.body !== tab.draftBody &&
+        next.body !== tab.savedBody
+      ) {
+        this.open(next)
+        this.changed()
+      }
+    }
+    if (prev.opening && !next.opening)
+      this.deferBind(this.env.getActiveEditor())
+  }
 
-      if (selection) {
-        view.dispatch({
-          selection,
-          scrollIntoView: true
+  private onLoad = (view: EditorView) => {
+    if (
+      this.stopped ||
+      !view?.state?.doc ||
+      view !== this.env.getActiveEditor()
+    )
+      return
+    if (!this.installed) {
+      try {
+        this.dispatch('editor:add-extension', { extension: this.extension })
+        this.installed = true
+        this.add({
+          dispose: () =>
+            this.dispatch('editor:remove-extension', {
+              extension: this.extension
+            })
         })
+      } catch {
+        this.warn(
+          'Note Tabs could not monitor this editor. Save the note before switching.'
+        )
+        return
       }
-    } finally {
-      this.isApplyingDraft = false
     }
-
-    if (this.pendingActivation.focusEditor) {
-      this.dispatchEditor('editor:focus')
-    }
-
-    this.pendingActivation = null
+    this.deferBind(view)
   }
 
-  private handleNoteClosed(noteId: string) {
-    const index = this.tabs.findIndex(tab => tab.noteId === noteId)
-    if (index < 0) {
-      this.activeTabId = null
-      this.emitChange()
-      return
-    }
-
-    const [closedTab] = this.tabs.splice(index, 1)
-    this.pushClosedTab(cloneTab(closedTab))
-
-    const nextTab = this.tabs[index] ?? this.tabs[index - 1] ?? null
-    this.activeTabId = nextTab ? nextTab.noteId : null
-    this.emitChange()
-    this.persistSession()
-
-    if (nextTab) {
-      this.activateTab(nextTab.noteId, { focusEditor: false, pushState: false })
-    }
-  }
-
-  private handleSaveCompleted(noteId: string, snapshot: StoreSnapshot) {
-    const tab = this.findTab(noteId)
-    if (!tab) return
-
-    tab.savedBody = snapshot.noteId === noteId ? snapshot.savedBody : tab.savedBody
-    if (tab.draftBody === tab.savedBody) {
-      tab.draftBody = null
-    }
-
-    this.emitChange()
-    this.persistSession()
-  }
-
-  private ensureTabForSnapshot(snapshot: StoreSnapshot) {
-    if (!snapshot.noteId) {
-      this.activeTabId = null
-      return
-    }
-
-    const existing = this.findTab(snapshot.noteId)
-    if (existing) {
-      existing.title = snapshot.title
-      existing.bookId = snapshot.bookId
-      existing.viewMode = snapshot.viewMode
-      existing.savedBody = snapshot.savedBody
-      existing.lastViewedAt = Date.now()
-    } else {
-      this.tabs.push({
-        noteId: snapshot.noteId,
-        title: snapshot.title,
-        bookId: snapshot.bookId,
-        viewMode: snapshot.viewMode,
-        lastViewedAt: Date.now(),
-        savedBody: snapshot.savedBody,
-        draftBody: null,
-        selection: null
+  private deferBind(view?: EditorView | null) {
+    if (view)
+      queueMicrotask(() => {
+        if (!this.stopped && view === this.env.getActiveEditor())
+          this.bindEditor()
       })
-      this.trimTabs(snapshot.noteId)
-    }
-
-    this.closedTabs = this.closedTabs.filter(tab => tab.noteId !== snapshot.noteId)
-    this.activeTabId = snapshot.noteId
   }
 
-  private syncTabFromStore(
-    snapshot: StoreSnapshot,
-    opts?: {
-      syncSavedBody?: boolean
-    }
-  ) {
-    if (!snapshot.noteId) return
-    const tab = this.findTab(snapshot.noteId)
-    if (!tab) return
-
-    tab.title = snapshot.title
-    tab.bookId = snapshot.bookId
-    tab.viewMode = snapshot.viewMode
-
-    if (opts?.syncSavedBody) {
-      tab.savedBody = snapshot.savedBody
-    }
-
-    if (tab.draftBody === tab.savedBody) {
-      tab.draftBody = null
-    }
-
-    this.emitChange()
-    this.persistSession()
+  editorRendered(id: string | null) {
+    if (this.stopped || id !== this.current.id) return
+    this.outgoing = undefined
+    this.bindEditor()
   }
 
-  private captureCurrentEditorState(noteId = this.activeTabId ?? undefined, store?: StoreSnapshot) {
-    if (!noteId) return
-
-    const tab = this.findTab(noteId)
-    if (!tab) return
-
-    const view = getEditorView()
-    if (view) {
-      const body = view.state.doc.toString()
-      const selection = view.state.selection.main
-      const savedBody = store?.savedBody ?? tab.savedBody
-      const nextDraftBody = body === savedBody ? null : body
-      const didChangeDirtyState = nextDraftBody !== tab.draftBody
-
-      tab.savedBody = savedBody
-      tab.selection = {
-        anchor: selection.anchor,
-        head: selection.head
+  private bindEditor() {
+    if (this.stopped || this.quitting || this.restoring || this.applying) return
+    const { id, opening, readOnly, body } = this.current
+    if (!id || opening || readOnly || this.state.activeTabId !== id) return
+    const tab = this.state.find(id),
+      view = this.env.getActiveEditor()
+    if (
+      !tab ||
+      !view?.state?.doc ||
+      view.dom?.isConnected === false ||
+      view.state.readOnly
+    )
+      return
+    const doc = view.state.doc
+    if (this.outgoing?.view === view && this.outgoing.doc === doc) return
+    if (
+      this.owner?.view !== view ||
+      this.owner.id !== id ||
+      this.owner.doc !== doc
+    ) {
+      const text = doc.toString()
+      if (text !== body && text !== tab.draftBody) return
+      const target = tab.draftBody ?? text
+      const selection = clampSelection(tab.selection, target.length)
+      this.applying = true
+      try {
+        if (target !== text || selection)
+          view.dispatch({
+            changes:
+              target !== text
+                ? { from: 0, to: doc.length, insert: target }
+                : undefined,
+            selection: selection ?? undefined,
+            scrollIntoView: !!selection
+          })
+        const { anchor, head } = view.state.selection.main
+        tab.selection = { anchor, head }
+        this.owner = { view, id, doc: view.state.doc }
+      } catch {
+        this.warn(
+          'Note Tabs could not restore the draft. Reopen the note to try again.'
+        )
+      } finally {
+        this.applying = false
       }
-      tab.draftBody = nextDraftBody
-      tab.lastViewedAt = Date.now()
+    }
+    if (this.focus === id) {
+      this.focus = undefined
+      this.dispatch('editor:focus')
+    }
+  }
 
-      if (didChangeDirtyState) {
-        this.emitChange()
-      }
-
-      this.persistSession()
+  private onUpdate(update: ViewUpdate) {
+    if (
+      this.stopped ||
+      this.applying ||
+      (!update.docChanged && !update.selectionSet)
+    )
       return
+    const { id, body, readOnly } = this.current
+    const { view, startState, state } = update
+    if (
+      !id ||
+      readOnly ||
+      this.state.activeTabId !== id ||
+      this.env.getActiveEditor() !== view ||
+      view.state !== state
+    )
+      return
+    if (this.outgoing?.view === view && this.outgoing.doc === startState.doc)
+      return
+    const tab = this.state.find(id)
+    if (!tab) return
+    if (
+      this.owner?.view !== view ||
+      this.owner.id !== id ||
+      this.owner.doc !== startState.doc
+    ) {
+      if (startState.doc.toString() !== body) return
+      if (!update.docChanged && tab.draftBody !== null) return
     }
-
-    const legacyEditor = getLegacyEditor()
-    if (!legacyEditor) return
-
-    const body = legacyEditor.getValue()
-    const anchor = legacyEditor.getCursor('anchor')
-    const head = legacyEditor.getCursor('head')
-    const savedBody = store?.savedBody ?? tab.savedBody
-    const nextDraftBody = body === savedBody ? null : body
-
-    tab.savedBody = savedBody
-    tab.selection = {
-      anchor: legacyEditor.indexFromPos(anchor),
-      head: legacyEditor.indexFromPos(head)
-    }
-    tab.draftBody = nextDraftBody
-    tab.lastViewedAt = Date.now()
-    this.emitChange()
-    this.persistSession()
-  }
-
-  private trimTabs(protectedNoteId?: string) {
-    const { maxTabs } = this.getConfig()
-    if (this.tabs.length <= maxTabs) return
-
-    const removableTabs = this.tabs
-      .filter(
-        tab => tab.noteId !== this.activeTabId && tab.noteId !== protectedNoteId
-      )
-      .sort((a, b) => {
-        const aDirty = isDirtyTab(a) ? 1 : 0
-        const bDirty = isDirtyTab(b) ? 1 : 0
-        if (aDirty !== bDirty) return aDirty - bDirty
-        return a.lastViewedAt - b.lastViewedAt
-      })
-
-    while (this.tabs.length > maxTabs && removableTabs.length > 0) {
-      const tab = removableTabs.shift()
-      if (!tab) break
-      this.tabs = this.tabs.filter(current => current.noteId !== tab.noteId)
-      this.pushClosedTab(cloneTab(tab))
-    }
-  }
-
-  private pushClosedTab(tab: NoteTab) {
-    this.closedTabs = [tab, ...this.closedTabs.filter(item => item.noteId !== tab.noteId)]
-    const { maxClosedTabs } = this.getConfig()
-    this.closedTabs = this.closedTabs.slice(0, maxClosedTabs)
-  }
-
-  private persistSession() {
-    if (this.isRestoring) return
-
-    const config = this.getConfig()
-    if (!config.restorePreviousSession) return
-
-    this.sessionStore?.scheduleSave({
-      version: 1,
-      updatedAt: Date.now(),
-      activeTabId: this.activeTabId,
-      tabs: this.tabs.map(tab => serializeTab(tab, config, this.warnedForLargeDrafts)),
-      closedTabs: this.closedTabs.map(tab =>
-        serializeTab(tab, config, this.warnedForLargeDrafts)
-      )
-    })
-  }
-
-  private getConfig(): ManagerConfig {
-    return {
-      maxTabs: Math.max(1, inkdrop.config.get('note-tabs.maxTabs') || 12),
-      maxClosedTabs: Math.max(
-        0,
-        inkdrop.config.get('note-tabs.maxClosedTabs') || 10
-      ),
-      maxPersistedDraftBytes: Math.max(
-        1024,
-        inkdrop.config.get('note-tabs.maxPersistedDraftBytes') || 1024 * 1024
-      ),
-      persistDirtyDrafts:
-        inkdrop.config.get('note-tabs.persistDirtyDrafts') !== false,
-      restorePreviousSession:
-        inkdrop.config.get('note-tabs.restorePreviousSession') !== false
+    this.owner = { view, id, doc: state.doc }
+    const { anchor, head } = state.selection.main
+    if (update.docChanged) {
+      const text = state.doc.toString()
+      if (
+        update.transactions.some(
+          tr => tr.annotation(Transaction.addToHistory) === false
+        ) &&
+        text === body
+      ) {
+        this.owner = undefined
+        this.deferBind(view)
+        return
+      }
+      this.interacted = true
+      if (this.restoring) this.changedDuringLoad.add(id)
+      if (this.saving?.id === id) {
+        this.saving.edited = text
+        // Undo to the old base is still an edit if the in-flight save wins.
+        if (text === tab.savedBody && text !== this.saving.body)
+          tab.unverified = true
+      }
+      this.state.edit(id, text, { anchor, head })
+      this.changed()
+    } else if (
+      tab.selection?.anchor !== anchor ||
+      tab.selection.head !== head
+    ) {
+      tab.selection = { anchor, head }
+      this.persist()
     }
   }
-
-  private getStoreSnapshot(): StoreSnapshot {
-    const {
-      editingNote,
-      editor: { savingNoteId = null, viewMode = DEFAULT_VIEW_MODE } = {}
-    } = inkdrop.store.getState()
-
-    return {
-      noteId: editingNote ? editingNote._id : null,
-      title: editingNote?.title || 'Untitled',
-      bookId: editingNote?.bookId || null,
-      savedBody: editingNote?.body || '',
-      viewMode,
-      savingNoteId
-    }
-  }
-
-  private findTab(noteId: string) {
-    return this.tabs.find(tab => tab.noteId === noteId) || null
-  }
-
-  private handlePersistenceError = (title: string, error: unknown) => {
-    if (this.persistenceErrorShown) return
-    this.persistenceErrorShown = true
-    inkdrop.notifications.addError(title, {
-      detail: error instanceof Error ? error.message : String(error),
-      dismissable: true
-    })
-  }
-
-  private emitChange() {
-    this.snapshot = {
-      tabs: this.tabs,
-      activeTabId: this.activeTabId,
-      canReopenClosedTab: this.closedTabs.length > 0,
-      isRestoring: this.isRestoring
-    }
-
-    for (const listener of this.listeners) {
-      listener()
-    }
-  }
-}
-
-export function setTabManager(manager: TabManager | null) {
-  tabManager = manager
-}
-
-export function getTabManager() {
-  return tabManager
-}
-
-function serializeTab(
-  tab: NoteTab,
-  config: ManagerConfig,
-  warnedForLargeDrafts: Set<string>
-): PersistedTab {
-  const persisted: PersistedTab = {
-    noteId: tab.noteId,
-    title: tab.title,
-    bookId: tab.bookId,
-    viewMode: tab.viewMode,
-    lastViewedAt: tab.lastViewedAt,
-    selection: tab.selection
-  }
-
-  if (
-    !config.persistDirtyDrafts ||
-    !isDirtyTab(tab) ||
-    typeof tab.draftBody !== 'string'
-  ) {
-    return persisted
-  }
-
-  const draftSize = Buffer.byteLength(tab.draftBody, 'utf8')
-  if (draftSize > config.maxPersistedDraftBytes) {
-    if (!warnedForLargeDrafts.has(tab.noteId)) {
-      warnedForLargeDrafts.add(tab.noteId)
-      inkdrop.notifications.addInfo('Skipped restoring a large draft on restart', {
-        detail: `${tab.title || 'Untitled'} exceeded the note-tabs draft size limit.`,
-        dismissable: true
-      })
-    }
-    return persisted
-  }
-
-  persisted.savedBody = tab.savedBody
-  persisted.draftBody = tab.draftBody
-  return persisted
-}
-
-function deserializeTab(tab: PersistedTab): NoteTab {
-  return {
-    noteId: tab.noteId,
-    title: tab.title,
-    bookId: tab.bookId,
-    viewMode: tab.viewMode,
-    lastViewedAt: tab.lastViewedAt,
-    savedBody: tab.savedBody ?? '',
-    draftBody: tab.draftBody ?? null,
-    selection: tab.selection
-  }
-}
-
-function cloneTab(tab: NoteTab): NoteTab {
-  return {
-    ...tab,
-    selection: tab.selection ? { ...tab.selection } : null
-  }
-}
-
-function isDirtyTab(tab: NoteTab) {
-  return typeof tab.draftBody === 'string' && tab.draftBody !== tab.savedBody
-}
-
-function getEditorView(editor = inkdrop.getActiveEditor()) {
-  if (!editor) return null
-  const candidate = editor as any
-  if (
-    candidate.state &&
-    typeof candidate.dispatch === 'function' &&
-    candidate.state.doc
-  ) {
-    return candidate
-  }
-  if (
-    candidate.cm &&
-    candidate.cm.state &&
-    typeof candidate.cm.dispatch === 'function' &&
-    candidate.cm.state.doc
-  ) {
-    return candidate.cm
-  }
-
-  return null
-}
-
-function getLegacyEditor(editor = inkdrop.getActiveEditor()) {
-  if (!editor) return null
-  const candidate = editor as any
-
-  if (
-    candidate.cm &&
-    typeof candidate.cm.getValue === 'function' &&
-    typeof candidate.cm.getCursor === 'function' &&
-    typeof candidate.cm.indexFromPos === 'function'
-  ) {
-    return candidate.cm
-  }
-
-  if (
-    typeof candidate.getValue === 'function' &&
-    typeof candidate.getCursor === 'function' &&
-    typeof candidate.indexFromPos === 'function'
-  ) {
-    return candidate
-  }
-
-  return null
-}
-
-function clampSelection(selection: TabSelection | null, length: number) {
-  if (!selection) return null
-
-  return {
-    anchor: clamp(selection.anchor, length),
-    head: clamp(selection.head, length)
-  }
-}
-
-function clamp(value: number, max: number) {
-  return Math.max(0, Math.min(value, max))
 }

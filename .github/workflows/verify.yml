@@ -1,0 +1,35 @@
+name: Verify Note Tabs
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0 # Run the original distribution in differential tests.
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22.18.0
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run test:pr
+      - name: Check tracked bundles against a fresh build
+        run: git diff --exit-code -- lib
+      - name: Extended checks
+        if: github.event_name == 'workflow_dispatch'
+        run: npm run test:coverage && npm run test:mutation && npm run test:performance && npm run test:soak

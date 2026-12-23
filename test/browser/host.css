@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light dark;
+  --editor-background: light-dark(#fff, #22252a);
+  --page-background: light-dark(#f6f6f6, #191c21);
+  --text-color: light-dark(#25282b, #eee);
+  --selected-text-color: var(--text-color);
+  --muted-text-color: light-dark(#565a60, #b6b7bd);
+  --border-color: light-dark(#d8d9dc, #484b51);
+  --button-background: light-dark(#dedfe1, #44474d);
+  --button-hover-background-color: light-dark(#d1d4da, #4a4e55);
+  --primary-color: light-dark(#2864cc, #78abff);
+  font: 16px/1.4 system-ui;
+  color: var(--text-color);
+  background: var(--page-background);
+}
+
+body {
+  margin: 0;
+}
+main {
+  display: flex;
+  height: 100vh;
+}
+aside {
+  flex: 0 0 10rem;
+  padding: 12px;
+}
+.editor-layout {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  background: var(--editor-background);
+}
+.editor-layout h1 {
+  font-size: 1.4rem;
+  margin: 1rem;
+  overflow-wrap: anywhere;
+}
+.cm-editor {
+  padding: 0 1rem;
+}

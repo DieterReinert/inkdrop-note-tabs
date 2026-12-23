@@ -1,7 +1,11 @@
 {
   "name": "note-tabs",
+  "type": "module",
   "main": "./lib/index.js",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "styleSheets": [
+    "note-tabs.css"
+  ],
   "description": "Browser-like note tabs for Inkdrop",
   "repository": {
     "type": "git",
@@ -19,7 +23,7 @@
   ],
   "license": "MIT",
   "files": [
-    "lib",
+    "lib/index.js",
     "styles",
     "menus",
     "keymaps",
@@ -29,11 +33,24 @@
   ],
   "scripts": {
     "lint": "eslint .",
-    "build": "tsc",
+    "typecheck": "tsc && tsc -p tsconfig.legacy.json",
+    "build": "node scripts/build.mjs",
+    "build:legacy": "node scripts/build.mjs legacy",
+    "build:modern": "node scripts/build.mjs modern",
+    "test": "npm run build && node --import tsx --test test/storage.mjs test/regression.mjs test/race.mjs test/property.mjs",
+    "test:model": "node --import tsx --test test/model.mjs test/exhaustive.mjs",
+    "test:compatibility": "node --test test/compatibility.mjs test/package.mjs",
+    "test:e2e": "node --test test/browser.mjs",
+    "test:performance": "node --expose-gc --test test/performance.mjs",
+    "test:soak": "node --expose-gc --test test/soak.mjs",
+    "test:mutation": "node scripts/mutate.mjs",
+    "test:coverage": "c8 --include=src/** --reporter=text node --import tsx --test test/storage.mjs test/property.mjs test/model.mjs test/exhaustive.mjs test/race.mjs",
+    "test:pr": "npm run typecheck && npm run lint && npm test && npm run test:model && npm run test:compatibility && npm run test:e2e",
+    "test:all": "npm run test:pr && npm run test:coverage && npm run test:mutation && npm run test:performance && npm run test:soak",
     "prepublishOnly": "npm run lint && npm run build"
   },
   "engines": {
-    "inkdrop": "^6.x"
+    "inkdrop": "^6.5.0"
   },
   "devDependencies": {
     "@codemirror/state": "^6.7.6",
@@ -51,6 +68,7 @@
     "prettier": "^3.8.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "semver": "^7.8.6",
     "tsx": "^4.23.16",
     "typescript": "^6.0.2"
   }

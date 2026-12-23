@@ -1,14 +1,19 @@
 import React from 'react'
 import { EditorHeaderNoteTabs } from './editor-header-note-tabs.js'
+import type { TabManager } from '../tab-manager.js'
 
 export function createNoteTabsEditorLayout(
-  OriginalEditorLayout: React.ComponentType<any>
+  OriginalEditorLayout: React.ComponentType,
+  manager: TabManager
 ) {
-  const NoteTabsEditorLayout = (props: any) => {
+  const NoteTabsEditorLayout = (props: object) => {
+    // Other plugins may still hold this component after deactivation.
+    const active = NoteTabsEditorLayout.manager
+    if (!active) return <OriginalEditorLayout {...props} />
     return (
       <div className="note-tabs-editor-layout">
         <div className="note-tabs-editor-layout__tabs">
-          <EditorHeaderNoteTabs />
+          <EditorHeaderNoteTabs manager={active} />
         </div>
 
         <div className="note-tabs-editor-layout__body">
@@ -17,6 +22,7 @@ export function createNoteTabsEditorLayout(
       </div>
     )
   }
+  NoteTabsEditorLayout.manager = manager as TabManager | null
 
   return NoteTabsEditorLayout
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { host, ids, distribution, original, turn } from './host.mjs'
@@ -133,5 +134,56 @@ test('0.1.0 characterization and differential upgrade/downgrade', async t => {
     const next = await target.read()
     assert.equal(next.tabs[0].draftBody, draft)
     assert.deepEqual(ids(next.closedTabs), ['B'])
+  }
+})
+
+test('released mixed v1 file survives both upgrades and repeated downgrades', async t => {
+  const golden = JSON.parse(await readFile('test/fixtures/0.1.0.json', 'utf8'))
+  for (const first of ['modern', 'legacy']) {
+    const root = await host(t, first)
+    await root.write(golden)
+    for (const kind of [first, 'legacy', 'modern', 'modern', 'legacy']) {
+      const h = await host(t, kind, {}, root.env.userDataPath),
+        p = await distribution(kind)
+      const m = await h.start(p)
+      assert.equal(m.getSnapshot().activeTabId, 'C')
+      assert.deepEqual(
+        m.getSnapshot().tabs.map(t => t.draftBody),
+        ['', '中文\n🍋', null]
+      )
+      await h.stop(p)
+      assert.deepEqual(await h.read(), golden)
+    }
+  }
+})
+
+test('interrupt real file writes, restart through the opposite adapter and preserve every complete draft', async t => {
+  for (const stage of [
+    'debounce',
+    'before',
+    'partial',
+    'pending',
+    'committed'
+  ]) {
+    const h = await host(t, 'legacy'),
+      p = await distribution('legacy')
+    await h.write(await readFile('test/fixtures/0.1.0.json', 'utf8'))
+    const child = spawnSync(
+      process.execPath,
+      ['test/interrupt.mjs', h.env.userDataPath, stage],
+      { timeout: 15000 }
+    )
+    assert.equal(child.status, 67, child.stderr.toString())
+    const m = await h.start(p)
+    assert.equal(m.getSnapshot().activeTabId, stage === 'committed' ? 'X' : 'C')
+    assert.equal(m.getSnapshot().tabs[0].draftBody, '')
+    await h.stop(p)
+    const result = await h.read()
+    if (stage === 'pending')
+      assert.equal(result.recovery[0].draftBody, 'in flight')
+    if (stage === 'committed')
+      assert.equal(result.tabs.at(-1).draftBody, 'in flight')
+    if (stage === 'partial')
+      assert.equal((await readFile(h.file + '.tmp')).length, 11)
   }
 })

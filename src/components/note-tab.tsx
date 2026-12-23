@@ -1,4 +1,5 @@
-import React, { useCallback } from 'react'
+import React, { useCallback, useLayoutEffect, useRef } from 'react'
+import { dirty as isDirty } from '../tabs.js'
 import type { NoteTab as NoteTabState } from '../types.js'
 
 interface Props {
@@ -15,7 +16,12 @@ export const NoteTab = function NoteTab({
   onClose
 }: Props) {
   const title = tab.title.trim() || 'Untitled'
-  const dirty = typeof tab.draftBody === 'string' && tab.draftBody !== tab.savedBody
+  const dirty = isDirty(tab)
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (active)
+      ref.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [active, title])
 
   const handleSelect = useCallback(() => {
     onSelect(tab.noteId)
@@ -41,6 +47,7 @@ export const NoteTab = function NoteTab({
 
   return (
     <div
+      ref={ref}
       className={`editor-header-note-tabs__tab ${
         active ? 'is-active' : ''
       } ${dirty ? 'is-dirty' : ''}`}
@@ -48,6 +55,10 @@ export const NoteTab = function NoteTab({
     >
       <button
         type="button"
+        role="tab"
+        aria-selected={active}
+        aria-description={dirty ? 'Unsaved changes' : undefined}
+        tabIndex={active ? 0 : -1}
         className="editor-header-note-tabs__tab-button"
         onClick={handleSelect}
         title={title}

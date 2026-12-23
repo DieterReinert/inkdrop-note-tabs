@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "updatedAt": 1798020511630,
+  "activeTabId": "C",
+  "tabs": [
+    {
+      "noteId": "A",
+      "title": "A",
+      "bookId": "book:1",
+      "viewMode": "edit",
+      "lastViewedAt": 1798020511626,
+      "selection": { "anchor": 0, "head": 0 },
+      "savedBody": "saved A",
+      "draftBody": ""
+    },
+    {
+      "noteId": "B",
+      "title": "B",
+      "bookId": "book:1",
+      "viewMode": "sideBySide",
+      "lastViewedAt": 1798020511628,
+      "selection": { "anchor": 5, "head": 0 },
+      "savedBody": "saved B",
+      "draftBody": "中文\n🍋"
+    },
+    {
+      "noteId": "C",
+      "title": "C",
+      "bookId": "book:1",
+      "viewMode": "preview",
+      "lastViewedAt": 1798020511630,
+      "selection": { "anchor": 0, "head": 0 }
+    }
+  ],
+  "closedTabs": [
+    {
+      "noteId": "D",
+      "title": "D",
+      "bookId": "book:1",
+      "viewMode": "edit",
+      "lastViewedAt": 1798020511629,
+      "selection": { "anchor": 8, "head": 0 },
+      "savedBody": "saved D",
+      "draftBody": "archived"
+    }
+  ]
+}

@@ -9,6 +9,7 @@ import { EditorView } from '@codemirror/view'
 import { EditorState } from '@codemirror/state'
 
 const require = createRequire(import.meta.url)
+const commonView = require('@codemirror/view').EditorView
 export const baseline = '7399fa36976400c5e584355fa316aec743cf73bb'
 export const turn = () => new Promise(resolve => setImmediate(resolve))
 export const ids = tabs => tabs.map(t => t.noteId)
@@ -68,7 +69,7 @@ export async function distribution(kind, dir = '.') {
 export async function host(t, kind = 'modern', settings = {}, root) {
   const cjs = kind !== 'modern'
   const State = cjs ? require('@codemirror/state').EditorState : EditorState
-  const View = cjs ? require('@codemirror/view').EditorView : EditorView
+  const View = cjs ? commonView : EditorView
   const dir = root ?? (await fs.mkdtemp(path.join(tmpdir(), 'note-tabs-')))
   if (!root) t.after(() => fs.rm(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'plugins', 'note-tabs', 'session.json')

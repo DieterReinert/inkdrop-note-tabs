@@ -204,9 +204,20 @@
 }
 
 .editor-header-note-tabs__tab:hover .editor-header-note-tabs__close-button,
+.editor-header-note-tabs__tab:focus-within .editor-header-note-tabs__close-button,
 .editor-header-note-tabs__tab.is-active .editor-header-note-tabs__close-button {
   opacity: 0.95;
   pointer-events: auto;
+}
+
+@media (forced-colors: active) {
+  .editor-header-note-tabs button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .editor-header-note-tabs__dirty-dot {
+    border: 3px solid ButtonText;
+  }
 }
 
 .editor-header-note-tabs.is-restoring {

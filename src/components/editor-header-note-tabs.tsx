@@ -1,28 +1,29 @@
-import React, { useCallback, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { COMMANDS } from '../commands.js'
-import type { NoteTabsCommands } from '../commands.js'
 import { NoteTab } from './note-tab.js'
-import { getTabManager } from '../tab-manager.js'
-import type { NoteTabsSnapshot } from '../types.js'
+import type { TabManager } from '../tab-manager.js'
 
-const EMPTY_SNAPSHOT: NoteTabsSnapshot = {
-  tabs: [],
-  activeTabId: null,
-  canReopenClosedTab: false,
-  isRestoring: true
-}
-
-export const EditorHeaderNoteTabs = () => {
+export const EditorHeaderNoteTabs = ({ manager }: { manager: TabManager }) => {
+  const { subscribe, getSnapshot, dispatch } = manager
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
-  const dispatch = inkdrop.commands.getDispatch<NoteTabsCommands>(document.body)
+  useEffect(() => {
+    // A note switch between identical documents may not reset CodeMirror.
+    queueMicrotask(() => manager.editorRendered(snapshot.activeTabId))
+  }, [manager, snapshot.activeTabId])
 
-  const handleSelect = useCallback((noteId: string) => {
-    dispatch(COMMANDS.activateTab, { noteId })
-  }, [dispatch])
+  const handleSelect = useCallback(
+    (noteId: string) => {
+      dispatch(COMMANDS.activateTab, { noteId })
+    },
+    [dispatch]
+  )
 
-  const handleClose = useCallback((noteId: string) => {
-    dispatch(COMMANDS.closeTab, { noteId })
-  }, [dispatch])
+  const handleClose = useCallback(
+    (noteId: string) => {
+      dispatch(COMMANDS.closeTab, { noteId })
+    },
+    [dispatch]
+  )
 
   const handleReopen = useCallback(() => {
     dispatch(COMMANDS.reopenClosedTab)
@@ -36,7 +37,31 @@ export const EditorHeaderNoteTabs = () => {
         snapshot.isRestoring ? 'is-restoring' : ''
       }`}
     >
-      <div className="editor-header-note-tabs__list" role="tablist">
+      <div
+        className="editor-header-note-tabs__list"
+        role="tablist"
+        aria-label="Open notes"
+        onKeyDown={event => {
+          if (
+            !(event.target instanceof HTMLElement) ||
+            event.target.role !== 'tab'
+          )
+            return
+          const tabs = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>('[role=tab]')
+          )
+          const i = tabs.indexOf(event.target)
+          const target = {
+            ArrowRight: i + 1,
+            ArrowLeft: i - 1,
+            Home: 0,
+            End: tabs.length - 1
+          }[event.key]
+          if (target === undefined) return
+          event.preventDefault()
+          tabs[(target + tabs.length) % tabs.length].focus()
+        }}
+      >
         {snapshot.tabs.map(tab => (
           <NoteTab
             key={tab.noteId}
@@ -61,16 +86,4 @@ export const EditorHeaderNoteTabs = () => {
       ) : null}
     </div>
   )
-}
-
-function subscribe(onStoreChange: () => void) {
-  const manager = getTabManager()
-  if (!manager) return () => {}
-  return manager.subscribe(onStoreChange)
-}
-
-function getSnapshot(): NoteTabsSnapshot {
-  const manager = getTabManager()
-  if (!manager) return EMPTY_SNAPSHOT
-  return manager.getSnapshot()
 }

@@ -1,24 +1,22 @@
 {
   "compilerOptions": {
     "target": "ESNext",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
     "lib": ["ESNext", "DOM"],
-    "declaration": true,
+    "noEmit": true,
     "strict": true,
-    "noImplicitAny": false,
     "skipLibCheck": true,
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
     "jsx": "react-jsx",
-    "outDir": "./lib",
     "rootDir": "./src",
     "paths": {
       "inkdrop": [
         "./node_modules/@inkdropapp/types/src/inkdrop-module/index.d.ts"
       ]
     },
-    "types": ["@inkdropapp/types", "node"]
+    "types": ["react"]
   },
-  "exclude": ["node_modules", "lib"]
+  "include": ["src/index.tsx"]
 }

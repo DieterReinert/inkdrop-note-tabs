@@ -14,6 +14,8 @@ export interface NoteTab {
   savedBody: string
   draftBody: string | null
   selection: TabSelection | null
+  conflict?: true
+  unverified?: true
 }
 
 export interface PersistedTab {
@@ -25,6 +27,8 @@ export interface PersistedTab {
   selection: TabSelection | null
   savedBody?: string
   draftBody?: string
+  conflict?: true
+  unverified?: true
 }
 
 export interface PersistedSession {
@@ -33,6 +37,15 @@ export interface PersistedSession {
   activeTabId: string | null
   tabs: PersistedTab[]
   closedTabs: PersistedTab[]
+  recovery?: PersistedTab[]
+}
+
+export interface ManagerConfig {
+  maxTabs: number
+  maxClosedTabs: number
+  maxPersistedDraftBytes: number
+  persistDirtyDrafts: boolean
+  restorePreviousSession: boolean
 }
 
 export interface NoteTabsSnapshot {

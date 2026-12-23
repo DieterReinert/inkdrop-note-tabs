@@ -1,0 +1,2 @@
+lib/*.js text eol=lf
+lib/*.cjs text eol=lf
