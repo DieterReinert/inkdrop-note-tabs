@@ -17,15 +17,17 @@ These are target ranges, not a matrix of tested desktop binaries. Neither build 
 
 The [ESM guide](https://developers.inkdrop.app/appendix/plugin-migration-to-es-modules), [official template](https://github.com/inkdropapp/plugins/tree/54234785d4a297c0b04fd728630632f4dd327962/tools/ipm-cli/templates/package) and [Vim](https://github.com/inkdropapp/plugins/tree/54234785d4a297c0b04fd728630632f4dd327962/packages/vim) use an explicit main file and host imports. One CommonJS build works on current 6.5 but needs Node. A native ESM entry fails in earlier loaders. No documented manifest field or inspected loader selected different `main` files based on the host version. npm conditional exports do not solve this.
 
-**Inspected, not run in Desktop.** In the installed Windows 6.5.1 `app.asar`:
+**Source inspection.** In the installed Windows 6.5.1 `app.asar`:
 
 - The package loader in `renderer/assets/actions-BZ3Apxtj.js` calls `activate(environment, state)` without awaiting its result. It awaits a thenable returned by `deactivate(environment)`. The application emits `app:quit` synchronously. Package teardown and eventual OS exit are different boundaries.
 - `renderer/index.html` permits scripts from `'self' 'unsafe-inline' blob: inkdrop-plugin:`. The renderer supplies shared module mappings. The plugin uses no dynamic evaluation, remote code, runtime transforms, global `inkdrop` or dynamic path probes.
-- Main-process stylesheet discovery resolves `styleSheets` inside `styles`. The renderer adds styles via the style manager and disposes the registrations in `deactivateResources()`. The plugin never reads CSS itself. The browser harness loads the CSS separately; it cannot confirm Desktop disposal.
+- Main-process stylesheet discovery resolves `styleSheets` inside `styles`. The renderer adds styles via the style manager and disposes the registrations in `deactivateResources()`. The plugin never reads CSS itself.
 - `main/index.js` validates absolute filesystem paths and forwards `rename` to the filesystem. The IPC serializer and renderer error reconstruction preserve `code`, including `ENOENT`. The bridge does not promise power-loss durability, file locking or atomic replacement on every volume.
 - The host can reuse an editor and call `setState` in a React effect after the store selects a note. The document can also be mirrored into `editingNote.body` before `editor.changed`. An open checks `openingNoteId` before committing. Inkdrop itself may save the outgoing note. Its open failure can carry `cause.status` and `debugInfo.noteId`. The plugin only treats a matching, revision-free 404 as a missing note. Ambiguous errors leave the draft intact.
 
-**Assumptions to recheck.** The historical hosts honor the documented v6 activation contract and supply compatible React, JSX runtime, CodeMirror, commands, layouts, configuration and database events. The exact Redux ordering, error metadata, component caching and timing of editor resets are implementation details, not stable API guarantees. A third party that replaces an editor without composing the prior component can hide the tabs. No plugin can force that third party to release an existing wrapper.
+**Tested in Desktop.** The [guest runs](verification.md#desktop-guest-runs) loaded the packed builds on selected 6.2–6.5 hosts. Both loaders supplied the required shared dependencies. Tests checked the actual editor, session file, shortcuts, three layouts, live settings, stylesheet disposal, Status Kanban and cold restart. `disablePackage()` can return before teardown finishes. Wait for the package's `onDidDeactivate` event before checking disk or re-enabling.
+
+**Assumptions to recheck.** The same contracts remain unverified on 6.0 and 6.1. The exact Redux ordering, error metadata, component caching and timing of editor resets are implementation details, not stable API guarantees. A third party that replaces an editor without composing the prior component can hide the tabs. No plugin can force that third party to release an existing wrapper.
 
 ## Shared implementation
 

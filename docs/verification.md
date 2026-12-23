@@ -1,6 +1,22 @@
 # Migration verification
 
-**Local checks passed on Windows x64. Desktop release validation remains open.** These results use synthetic notes, disposable files and an offline Chromium harness. They do not establish that any Inkdrop Desktop binary installed, updated, rendered or shut down the plugin correctly.
+**Both packages passed in real Inkdrop Desktop on Windows and Linux.** The eight tested configurations restored an intentionally empty draft after a process restart and kept a conflicting 0.1.0 draft separate from the newer saved note. Registry upgrades, macOS and the oldest 6.x hosts still need validation.
+
+## Desktop guest runs
+
+| Desktop x64 | CommonJS 0.1.1 | Native ESM 0.2.0 |
+| --- | --- | --- |
+| Windows | 6.2.0, 6.4.0 | 6.5.0, 6.5.1 |
+| Linux (Ubuntu 24.04 under WSL2, Xvfb) | 6.3.0, 6.4.0 | 6.5.0, 6.5.1 |
+
+`test/desktop.mjs` unpacks the local archive into a disposable profile with spaces and Japanese characters in its path. It launches the actual executable in `INKDROP_TEST_MODE=1` and checks the host version, Test Mode label, two demo notebooks, profile, package root, loaded version and CSS. It uses Playwright against that child process only. It does not attach to a running Inkdrop instance. The test blocks protocol registration and outbound main-process TCP, disables Chromium background networking and uses a dead proxy. The Linux runs used a separate loopback-only network namespace and a private display.
+
+- Three synthetic notes exercised switching, focus, middle-click, close buttons, history, all four shortcuts, wrapping, edit/preview/side-by-side and the full, slim and distraction-free layouts. Playwright sends physical key codes; on the Windows keyboard Inkdrop mapped `KeyZ` to W. This checks the renderer's keymap, not OS-level interception or native menus.
+- The test checks the Unicode edit and reversed selection in the session after disabling the plugin, the editor after re-enabling, a real save in the guest database, live limits of one tab and zero history, and stylesheet removal and re-registration.
+- Before terminating the first process, the test waits for the empty draft and its nonempty base in `session.json` and checks that the database still contains the base. A fresh process must show that empty edit as dirty, with the correct order, ID and saved database body. This tests a **completed checkpoint**, not a kill before the debounce, a graceful quit or power-loss durability.
+- Each configuration ran all four activation/teardown orders with Status Kanban 0.1.4, including opening a card, closing a tab on the board, using the remaining plugin and returning to one editor. The final conflict test takes a draft and saved base from the 0.1.0 fixture, substitutes a real guest ID and checks both the recovery row and the newer database body. This is a local conflict, not live synchronization.
+
+Desktop itself can change state after the document first appears. In 6.2.0 the host reapplied a navigation selection at 100 ms. In 6.5.1 a pending blur saved a new edit shortly after a mode switch. The test lets these host actions settle before creating its selection and unsaved edit. An early Windows run also showed the restored empty editor without its dirty marker; the cause was not established. The final runs explicitly check both the saved base and dirty marker. Desktop still exposes Node. The separate Chromium test below exercises the Node-free case.
 
 ## What was exercised
 
@@ -38,7 +54,7 @@ The mutation runner uses disposable copies, a passing control, explicit source s
 
 ### Browser and coexistence
 
-The browser imports the actual `lib/index.js` under the inspected CSP and a shared import map, without Node, Electron, a CommonJS loader or a global Inkdrop object. The optional [Status Kanban](https://github.com/DieterReinert/inkdrop-status-kanban/tree/6b45e1da7216939deb9d0337654436beb1dc5a79) run supplies its required legacy global. The sibling build and styles are read-only. The tests cover opening a card, returning to a draft, closing via command on the board, both teardown orders and three further enable/disable cycles per order. With Kanban outside the tabs wrapper the board replaces the strip; in the opposite order the strip stays above the board. Both return to one editor. Light/dark captures at 1280 CSS px (1×) and 360 px (2×) show active scroll position, focus, truncation and dirty indicators. The test host handles key events, storage, layouts and database notifications. OS shortcut interception, Desktop style disposal and native menus still need a real host.
+The browser imports the actual `lib/index.js` under the inspected CSP and a shared import map, without Node, Electron, a CommonJS loader or a global Inkdrop object. The optional [Status Kanban](https://github.com/DieterReinert/inkdrop-status-kanban/tree/6b45e1da7216939deb9d0337654436beb1dc5a79) run supplies its required legacy global. The sibling build and styles are read-only. The tests cover opening a card, returning to a draft, closing via command on the board, both teardown orders and three further enable/disable cycles per order. With Kanban outside the tabs wrapper the board replaces the strip; in the opposite order the strip stays above the board. Both return to one editor. Light/dark captures at 1280 CSS px (1×) and 360 px (2×) show active scroll position, focus, truncation and dirty indicators. The test host handles key events, storage, layouts and database notifications.
 
 ### Performance trade-off
 
@@ -69,4 +85,14 @@ git diff --exit-code -- lib
 
 To reproduce **expected failures** against 0.1.0 only, set `REPRO_ORIGINAL=1` for `node --test test/regression.mjs`. Clear it before the green run. `BASELINE_ONLY=1` selects just the original in the differential trace and benchmark. The browser writes synthetic screenshots to `.amp/in/artifacts/`. No real account, credentials, notes or live profile are required.
 
-Windows Desktop 6.5.1 was inspected statically. Redirecting `userData` alone did not establish isolation of the OS credential store. No Desktop session was started. Historical binaries, other OSes, a real registry upgrade/downgrade, the forthcoming sandbox and abrupt OS shutdown remain unverified. Follow the [release gates](migration.md#release-and-rollback-gates) before distribution.
+The Desktop harness is opt-in, outside `test:all`. Use a trusted extracted test build with verified guest-mode support in a disposable environment, Node 22 and `tar`. Never substitute a personal profile. Redirecting `userData` alone does not isolate the OS credential store. Set `KANBAN_PATH` as above for the board cases, or leave it unset for the standalone run. Example from the repository root:
+
+```powershell
+npm run build
+New-Item -Force -ItemType Directory .amp/in/artifacts | Out-Null
+npm pack ./dist/legacy --ignore-scripts --offline --pack-destination .amp/in/artifacts
+npm pack ./dist/modern --ignore-scripts --offline --pack-destination .amp/in/artifacts
+node test/desktop.mjs 6.5.1 C:\lab\6.5.1\app\Inkdrop.exe
+```
+
+On Linux, use the same archives and run e.g. `xvfb-run -a node test/desktop.mjs 6.4.0 /opt/Inkdrop/inkdrop` in an isolated environment. The harness checks the packaged entry, manifest, CSS, menus and keymap against the staged build. It removes its temporary profile on exit. Inkdrop 6.0/6.1, macOS, actual registry upgrades and downgrades, live sync, native menus and the forthcoming sandbox remain unverified. Follow the [release gates](migration.md#release-and-rollback-gates) before distribution.
