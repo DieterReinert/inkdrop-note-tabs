@@ -1,6 +1,6 @@
-# Migration verification
+# Pre-release migration verification
 
-**Both packages passed in real Inkdrop Desktop on Windows and Linux.** All 12 configurations installed the compatible update from a local registry, recovered an intentionally empty draft after a forced restart and retained the last edit across a normal quit. The oldest verified Desktop is 6.1.5. Neither candidate has been published.
+**Both packages passed in real Inkdrop Desktop on Windows and Linux.** All 12 configurations installed the compatible update from a local registry, recovered an intentionally empty draft after a forced restart and retained the last edit across a normal quit. The oldest verified Desktop is 6.1.5. These checks ran before publication.
 
 ## Desktop guest runs
 

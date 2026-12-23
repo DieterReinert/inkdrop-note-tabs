@@ -10,12 +10,12 @@ To keep memory usage lower, `note-tabs` keeps Inkdrop's single-editor model. Onl
 
 ## Install
 
-Install **note-tabs** from Inkdrop's plugin preferences, then reload the app. The two builds in this checkout are release candidates. Installing from the registry gets a published version, not this checkout.
+Install **note-tabs** from Inkdrop's plugin preferences, then reload the app. Inkdrop selects the build for your Desktop version. Both builds use the same settings and session file.
 
-| Inkdrop Desktop | Build | Entry point |
+| Inkdrop Desktop | Note Tabs | Format |
 | --- | --- | --- |
-| 6.0 through 6.4 | 0.1.1, legacy CommonJS | `dist/legacy/lib/legacy.cjs` |
-| 6.5 through 6.x | 0.2.0, native ES modules | `dist/modern/lib/index.js` |
+| 6.0 through 6.4 | 0.1.1 | Legacy CommonJS |
+| 6.5 through 6.x | 0.2.0 | Native ES modules |
 
 Older versions of Inkdrop may hide Note Tabs in the Install list when the latest release requires a newer Desktop. If the plugin is missing, use the standalone CLI. **Set `INKDROP_VERSION` to your actual Desktop version** before installing or updating. The CLI can default to 6.0.0 even on a newer machine. For example, on 6.5.1:
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: 0.2.0 (Inkdrop 6.5+) and 0.1.1 (Inkdrop 6.0–6.4)
+## 0.2.0 (Inkdrop 6.5–6.x) and 0.1.1 (Inkdrop 6.0–6.4) · 2026-12-23
 
 Both builds keep the same commands, shortcuts, setting names and defaults. The 6.5 build uses native ES modules, Inkdrop's filesystem and browser APIs. Earlier 6.x releases use a separate CommonJS package from the same source.
 

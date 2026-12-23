@@ -1,8 +1,8 @@
 # Note Tabs on Inkdrop 6
 
-**Ship two versions of `note-tabs` from one source tree.** The release candidates below are local. Do not publish until the Desktop and installer checks at the end pass. Research date: 2026-12-23.
+**Build two versions of `note-tabs` from one source tree.** Run the Desktop and installer checks at the end before publishing. Research date: 2026-12-23.
 
-| Host | Candidate | `engines.inkdrop` | Package to stage |
+| Host | Version | `engines.inkdrop` | Package to stage |
 | --- | --- | --- | --- |
 | 6.0–6.4 | 0.1.1 | `>=6.0.0 <6.5.0` | `dist/legacy` (CommonJS) |
 | 6.5 and later stable 6.x | 0.2.0 | `^6.5.0` | `dist/modern` (native ESM) |
