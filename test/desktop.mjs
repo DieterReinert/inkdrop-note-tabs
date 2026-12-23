@@ -7,17 +7,20 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
+import { verifyInstall, withRegistry } from './registry.mjs'
 
 const linux = process.platform === 'linux'
-const [version, binary] = process.argv.slice(2)
+const [version, binary, option] = process.argv.slice(2)
 assert.ok(linux || process.platform === 'win32')
 assert.ok(
-  ['6.2.0', '6.3.0', '6.4.0', '6.5.0', '6.5.1'].includes(version) && binary,
-  'Usage: node test/desktop.mjs <verified version> <absolute path to Inkdrop executable>'
+  ['6.1.5', '6.2.0', '6.3.0', '6.4.0', '6.5.0', '6.5.1'].includes(version) &&
+    binary &&
+    (!option || option === '--ipm'),
+  'Usage: node test/desktop.mjs <verified version> <absolute path to Inkdrop executable> [--ipm]'
 )
 const kind = version.startsWith('6.5.') ? 'modern' : 'legacy'
 const stage = join('dist', kind)
-const { version: build, main } = JSON.parse(
+const { version: build } = JSON.parse(
   await readFile(join(stage, 'package.json'), 'utf8')
 )
 const name = 'note-tabs'
@@ -39,7 +42,7 @@ const styles = (page, count) =>
 
 // As in the Code Runner test rig, stop before application startup. Don't let
 // test instances register inkdrop:// on the real desktop or call external APIs.
-async function isolate(endpoint) {
+async function isolate(endpoint, port = 0) {
   const socket = new WebSocket(endpoint)
   await once(socket, 'open')
   let id = 0
@@ -58,7 +61,8 @@ async function isolate(endpoint) {
               const connect = Socket.prototype.connect
               Socket.prototype.connect = function(...args) {
                 const options = Array.isArray(args[0]) ? args[0][0] : args[0]
-                return options?.path ? connect.apply(this,args) : this.destroy()
+                const local = options?.host === '127.0.0.1' && Number(options.port) === ${port} && ${port} > 0
+                return options?.path || local ? connect.apply(this,args) : this.destroy()
               }
               const noop = () => false
               app.setAsDefaultProtocolClient = noop
@@ -82,7 +86,74 @@ async function isolate(endpoint) {
   }
 }
 
-async function run(test) {
+// These functions run inside the isolated test child, never a running app.
+function nativeAction({ app, Menu, BrowserWindow }, label) {
+  if (label === 'quit') {
+    setImmediate(() => app.quit())
+    return true
+  }
+  const menu = Menu.getApplicationMenu()?.items.find(
+    item => item.label.replaceAll('&', '') === 'Navigate'
+  )
+  const items = menu?.submenu.items.filter(item => item.label === label)
+  if (items?.length !== 1 || !items[0].enabled)
+    return 'missing, disabled or duplicate: ' + label
+  items[0].click({}, BrowserWindow.getFocusedWindow())
+  return true
+}
+
+async function install({ app }, { apiUrl, build, old }) {
+  const ipm = globalThis.inkdropApplication.ipm
+  if (ipm.env.getInkdropDirectory() !== app.getPath('userData'))
+    return 'unexpected package root'
+  // Keep Desktop's version, resolver, updater, network client and extractor.
+  // Substitute only the server address, before installing any packages.
+  const defaults = ipm.registry.apiClient.defaults
+  defaults.baseURL = apiUrl + new URL(defaults.baseURL).pathname
+  await ipm.install('note-tabs', old)
+  const update = (await ipm.getOutdated()).find(p => p.name === 'note-tabs')
+  if (update?.version !== old || update.latestVersion !== build)
+    return 'wrong update offer'
+  await ipm.update('note-tabs')
+  if ((await ipm.getOutdated()).some(p => p.name === 'note-tabs'))
+    return 'unexpected second offer'
+  return true
+}
+
+async function inMain(endpoint, action, input) {
+  const socket = new WebSocket(endpoint)
+  await once(socket, 'open')
+  try {
+    const reply = once(socket, 'message')
+    socket.send(
+      JSON.stringify({
+        id: 1,
+        method: 'Runtime.evaluate',
+        params: {
+          returnByValue: true,
+          awaitPromise: true,
+          expression: `(() => {
+          const electron = process.getBuiltinModule('module').createRequire(process.execPath)('electron')
+          if (electron.app.getPath('userData') !== ${JSON.stringify(profile)}) return 'wrong profile'
+          return (${action})(electron, ${JSON.stringify(input)})
+        })()`
+        }
+      })
+    )
+    const [message] = await reply
+    const { result } = JSON.parse(message.data)
+    assert.equal(
+      result?.result.value,
+      true,
+      result?.exceptionDetails?.exception?.description?.split('\n')[0] ??
+        action.name
+    )
+  } finally {
+    socket.close()
+  }
+}
+
+async function run(test, { quit = false, registry } = {}) {
   const env = {
     INKDROP_TEST_MODE: '1',
     INKDROP_USER_DATA_PATH: profile,
@@ -155,7 +226,10 @@ async function run(test) {
   const timeout = setTimeout(stop, 75000)
   let browser
   try {
-    await Promise.race([endpoints[0].then(isolate), exited])
+    await Promise.race([
+      endpoints[0].then(url => isolate(url, registry?.port)),
+      exited
+    ])
     browser = await chromium.connectOverCDP(
       await Promise.race([endpoints[1], exited])
     )
@@ -163,6 +237,39 @@ async function run(test) {
     const page = context.pages()[0] ?? (await context.waitForEvent('page'))
     page.setDefaultTimeout(12000)
     page.on('pageerror', e => errors.push(e.name))
+    const endpoint = await endpoints[0]
+    if (test === restart) {
+      // Startup blur can flush Inkdrop's own save before the first Playwright
+      // locator runs. Observe the dirty → saving → clean transition in-page.
+      await page.waitForFunction(() => !!window.inkdrop?.store?.subscribe)
+      await page.evaluate(id => {
+        const seen = (window.restored = {
+          base: false,
+          dirty: false,
+          saving: false
+        })
+        const watch = () => {
+          const { editingNote, editor } = inkdrop.store.getState()
+          if (editingNote?._id !== id) return
+          if (editingNote.body === 'Saved Beacon') seen.base = true
+          if (editingNote.body !== '' || !editor.changed) return
+          if (
+            document.querySelector(
+              '.editor-header-note-tabs .is-active.is-dirty'
+            )
+          )
+            seen.dirty = true
+          if (editor.savingNoteId === id && seen.dirty) seen.saving = true
+        }
+        inkdrop.store.subscribe(watch)
+        new MutationObserver(watch).observe(document.body, {
+          subtree: true,
+          attributes: true,
+          childList: true
+        })
+        watch()
+      }, ids[1])
+    }
     await page.waitForFunction(
       () =>
         window.inkdrop?.store?.getState().books?.all?.length === 2 &&
@@ -174,6 +281,20 @@ async function run(test) {
         inkdrop.packages.getPackageDirPaths())
     ])
     assert.deepEqual(data, [profile, packages])
+    if (registry) {
+      const { apiUrl, old, requests } = registry
+      await inMain(endpoint, install, { apiUrl, old: old.version, build })
+      assert.deepEqual(
+        requests.filter(r => r[2]),
+        [
+          [version, old.version, true],
+          [version, build, true]
+        ]
+      )
+      assert.deepEqual(errors, [])
+      console.log(version, 'Desktop IPM upgraded', old.version, 'to', build)
+      return
+    }
     await page.waitForFunction(
       () => !!inkdrop.packages.getActivePackage('note-tabs')
     )
@@ -194,19 +315,30 @@ async function run(test) {
       'test mode, isolated paths, package and CSS verified'
     )
     try {
-      await test(page)
+      await test(page, label => inMain(endpoint, nativeAction, label))
+      if (quit) {
+        await inMain(endpoint, nativeAction, 'quit')
+        assert.deepEqual(await exit, [0, null])
+      }
     } catch (error) {
       console.error(
         'Guest state:',
         await page
-          .evaluate(ids => {
+          .evaluate(async ids => {
             const { editingNote, editor } = inkdrop.store.getState()
             const view = inkdrop.getActiveEditor()
+            const saved =
+              editingNote?._id &&
+              (await inkdrop.localDB.notes
+                .get(editingNote._id)
+                .catch(() => null))
             return {
               selected: ids?.indexOf(editingNote?._id),
               opening: !!editor.openingNoteId,
               saving: !!editor.savingNoteId,
               changed: editor.changed,
+              savedEmpty: saved?.body === '',
+              savedMatches: saved?.body === editingNote?.body,
               empty: editingNote?.body === '',
               matches: view?.state.doc.toString() === editingNote?.body,
               selection: view?.state.selection.main.toJSON(),
@@ -274,7 +406,7 @@ const active = (page, id, body) =>
   )
 const draft = 'Unfinished 日本語 📝'
 let ids
-async function verify(page) {
+async function verify(page, menu) {
   const tabs = page.locator('.editor-header-note-tabs')
   const tab = title => tabs.getByRole('tab', { name: title, exact: true })
   ids = await page.evaluate(async () => {
@@ -414,6 +546,15 @@ async function verify(page) {
   await shifted('T')
   await active(page, b, 'Saved Beacon')
   console.log('four keymap bindings and wrap passed')
+  await menu('Next Tab')
+  await active(page, a, draft)
+  await menu('Previous Tab')
+  await active(page, b, 'Saved Beacon')
+  await menu('Close Current Tab')
+  await active(page, a, draft)
+  await menu('Reopen Closed Tab')
+  await active(page, b, 'Saved Beacon')
+  console.log('native Navigate menu callbacks passed')
   await command(page, 'view:show-side-by-side')
   await page.waitForFunction(
     () => inkdrop.store.getState().editor.viewMode === 'sideBySide'
@@ -463,14 +604,17 @@ async function restart(page) {
   const tabs = page.locator('.editor-header-note-tabs')
   await tabs.getByRole('tab', { name: 'Beacon', selected: true }).waitFor()
   await active(page, b, '')
-  await tabs.locator('.is-active.is-dirty').waitFor()
-  assert.equal(
-    await page.evaluate(
-      async id => (await inkdrop.localDB.notes.get(id)).body === 'Saved Beacon',
-      b
-    ),
-    true
+  await page.waitForFunction(() => window.restored.dirty)
+  assert.ok(await page.evaluate(() => window.restored.base))
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  await page.waitForFunction(
+    async id =>
+      window.restored.saving &&
+      !inkdrop.store.getState().editor.changed &&
+      (await inkdrop.localDB.notes.get(id)).body === '',
+    b
   )
+  await tabs.locator('.is-active.is-dirty').waitFor({ state: 'detached' })
   assert.deepEqual(await tabs.getByRole('tab').allTextContents(), [
     'Atlas',
     'Beacon'
@@ -478,7 +622,7 @@ async function restart(page) {
   await tabs.getByRole('tab', { name: 'Atlas' }).click()
   await active(page, a, draft)
   console.log(
-    'fresh process restored empty draft, saved base, tab order and active note'
+    'fresh process restored the saved base, dirty empty draft and order; Desktop then saved the empty edit'
   )
   for (const [toggle, layout] of [
     ['sidebar', 'slim'],
@@ -497,6 +641,128 @@ async function restart(page) {
   await tabs.waitFor({ state: 'detached' })
   if (kanban) await coexist(page)
   await conflict(page, a)
+  await externalChange(page)
+  await active(page, a, draft)
+  await page.evaluate(text => {
+    const view = inkdrop.getActiveEditor()
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: text },
+      userEvent: 'input.type'
+    })
+  }, lastEdit)
+}
+
+const lastEdit = 'Final edit before quitting 🪴'
+async function externalChange(page) {
+  // Simulate another writer using Inkdrop's actual local database. Keep the
+  // changed note inactive so opening it is a separate, observable operation.
+  const id = ids[2]
+  const disk = await readSession()
+  const row = {
+    ...disk.tabs[0],
+    noteId: id,
+    title: 'Comet',
+    savedBody: 'Saved Comet',
+    draftBody: 'Old Comet draft'
+  }
+  disk.tabs.push(row)
+  await writeFile(session, JSON.stringify(disk))
+  await enable(page)
+  const tabs = page.locator('.editor-header-note-tabs:not(.is-restoring)')
+  await tabs.getByRole('tab', { name: 'Comet' }).waitFor()
+  await page.evaluate(async id => {
+    const db = inkdrop.localDB.notes
+    const note = await db.get(id)
+    await db.put({
+      ...note,
+      title: 'Renamed',
+      body: 'External revision',
+      updatedAt: Date.now()
+    })
+  }, id)
+  const renamed = tabs.getByRole('tab', { name: 'Renamed' })
+  await renamed.click()
+  await active(page, id, 'External revision')
+  await tabs.getByRole('tab', { name: 'Atlas' }).click()
+  await active(page, ids[0], draft)
+  await page.evaluate(async id => {
+    const db = inkdrop.localDB.notes
+    const note = await db.get(id)
+    if (note.body !== 'External revision')
+      throw Error('Overwritten external revision')
+    await db.remove(id, note._rev)
+  }, id)
+  await renamed.waitFor({ state: 'detached' })
+  await disable(page)
+  const result = await readSession()
+  assert.ok(![...result.tabs, ...result.closedTabs].some(t => t.noteId === id))
+  assert.ok(
+    result.recovery.some(
+      t =>
+        t.noteId === id &&
+        t.conflict &&
+        t.draftBody === row.draftBody &&
+        t.savedBody === row.savedBody
+    )
+  )
+  await enable(page)
+  await tabs.getByRole('tab', { name: 'Atlas', selected: true }).waitFor()
+  console.log(
+    'external rename, body update, conflict recovery and deletion passed'
+  )
+}
+
+async function afterQuit(page) {
+  await active(page, ids[0], lastEdit)
+  const saved = await page.evaluate(
+    async ([id, text]) => (await inkdrop.localDB.notes.get(id)).body === text,
+    [ids[0], lastEdit]
+  )
+  const disk = await readSession()
+  assert.ok(
+    saved ||
+      disk.tabs.some(t => t.noteId === ids[0] && t.draftBody === lastEdit)
+  )
+  console.log(
+    'edit immediately before app.quit survived restart; saved by host:',
+    saved
+  )
+  await command(page, 'core:new-note')
+  await page.waitForFunction(ids => {
+    const { editingNote, editor } = inkdrop.store.getState()
+    return (
+      editingNote?._id &&
+      !ids.includes(editingNote._id) &&
+      !editor.openingNoteId &&
+      inkdrop.getActiveEditor()?.state.doc.length === 0
+    )
+  }, ids)
+  await command(page, 'editor:focus')
+  await page.waitForFunction(() => inkdrop.getActiveEditor()?.hasFocus)
+  const id = await page.evaluate(() => inkdrop.store.getState().editingNote._id)
+  const text = 'First edit 日本語'
+  await page.keyboard.insertText(text)
+  await active(page, id, text)
+  await page.waitForFunction(() => inkdrop.store.getState().editor.changed)
+  await command(page, 'core:save-note')
+  await page.waitForFunction(
+    async ([id, text]) => {
+      const { editingNote, editor } = inkdrop.store.getState()
+      return (
+        editingNote?._id === id &&
+        !editor.changed &&
+        !editor.savingNoteId &&
+        (await inkdrop.localDB.notes.get(id)).body === text
+      )
+    },
+    [id, text]
+  )
+  await disable(page)
+  const result = await readSession()
+  assert.equal(result.activeTabId, id)
+  assert.equal(result.tabs.filter(t => t.noteId === id).length, 1)
+  assert.equal(result.tabs.find(t => t.noteId === id).draftBody, undefined)
+  console.log('new note kept one tab and the same ID through its first save')
 }
 
 async function conflict(page, id) {
@@ -605,25 +871,17 @@ async function coexist(page) {
 try {
   await mkdir('.amp/in/artifacts', { recursive: true })
   const dir = join(packages, name)
-  await mkdir(dir, { recursive: true })
-  const archive = await readFile(`.amp/in/artifacts/note-tabs-${build}.tgz`)
-  execFileSync('tar', ['-xzf', '-', '--strip-components=1'], {
-    cwd: dir,
-    input: archive
-  })
-  for (const file of [
-    'package.json',
-    main,
-    'styles/note-tabs.css',
-    'keymaps/note-tabs.json',
-    'menus/note-tabs.json'
-  ]) {
-    const packed = await readFile(join(dir, file))
-    assert.ok(
-      packed.equals(await readFile(join(stage, file))),
-      `Repack ${kind}: stale ${file}`
-    )
+  if (option === '--ipm') {
+    await withRegistry(registry => run(install, { registry }))
+  } else {
+    await mkdir(dir, { recursive: true })
+    const archive = await readFile(`.amp/in/artifacts/note-tabs-${build}.tgz`)
+    execFileSync('tar', ['-xzf', '-', '--strip-components=1'], {
+      cwd: dir,
+      input: archive
+    })
   }
+  await verifyInstall(dir, stage)
   if (kanban)
     for (const file of ['package.json', 'lib', 'styles']) {
       await cp(join(kanban, file), join(packages, 'status-kanban', file), {
@@ -631,7 +889,8 @@ try {
       })
     }
   await run(verify)
-  await run(restart)
+  await run(restart, { quit: true })
+  await run(afterQuit)
 } finally {
   await rm(home, { recursive: true, force: true, maxRetries: 5 })
 }

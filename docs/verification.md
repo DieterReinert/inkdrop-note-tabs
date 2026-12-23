@@ -1,22 +1,31 @@
 # Migration verification
 
-**Both packages passed in real Inkdrop Desktop on Windows and Linux.** The eight tested configurations restored an intentionally empty draft after a process restart and kept a conflicting 0.1.0 draft separate from the newer saved note. Registry upgrades, macOS and the oldest 6.x hosts still need validation.
+**Both packages passed in real Inkdrop Desktop on Windows and Linux.** All 12 configurations installed the compatible update from a local registry, recovered an intentionally empty draft after a forced restart and retained the last edit across a normal quit. The oldest verified Desktop is 6.1.5. Neither candidate has been published.
 
 ## Desktop guest runs
 
 | Desktop x64 | CommonJS 0.1.1 | Native ESM 0.2.0 |
 | --- | --- | --- |
-| Windows | 6.2.0, 6.4.0 | 6.5.0, 6.5.1 |
-| Linux (Ubuntu 24.04 under WSL2, Xvfb) | 6.3.0, 6.4.0 | 6.5.0, 6.5.1 |
+| Windows | 6.1.5, 6.2.0, 6.3.0, 6.4.0 | 6.5.0, 6.5.1 |
+| Linux (Ubuntu 24.04 under WSL2, Xvfb) | 6.1.5, 6.2.0, 6.3.0, 6.4.0 | 6.5.0, 6.5.1 |
 
-`test/desktop.mjs` unpacks the local archive into a disposable profile with spaces and Japanese characters in its path. It launches the actual executable in `INKDROP_TEST_MODE=1` and checks the host version, Test Mode label, two demo notebooks, profile, package root, loaded version and CSS. It uses Playwright against that child process only. It does not attach to a running Inkdrop instance. The test blocks protocol registration and outbound main-process TCP, disables Chromium background networking and uses a dead proxy. The Linux runs used a separate loopback-only network namespace and a private display.
+`test/desktop.mjs` launches a fresh child process in `INKDROP_TEST_MODE=1` with a disposable profile containing spaces and Japanese characters. It checks the version, Test Mode label, two demo notebooks, profile, package root, loaded version and CSS. Playwright connects only to this child. The harness blocks protocol registration and outbound main-process TCP except the optional loopback registry, disables Chromium background networking and uses a dead proxy. Linux also used a loopback-only network namespace and a private display.
 
-- Three synthetic notes exercised switching, focus, middle-click, close buttons, history, all four shortcuts, wrapping, edit/preview/side-by-side and the full, slim and distraction-free layouts. Playwright sends physical key codes; on the Windows keyboard Inkdrop mapped `KeyZ` to W. This checks the renderer's keymap, not OS-level interception or native menus.
+- Three synthetic notes exercised switching, focus, middle-click, close buttons, history, all four shortcuts, wrapping, edit/preview/side-by-side and the full, slim and distraction-free layouts. The test also invoked all four native Navigate menu callbacks. Playwright sends physical key codes; on the Windows keyboard Inkdrop mapped `KeyZ` to W. This does not test OS-level shortcut interception or physical menu clicks.
 - The test checks the Unicode edit and reversed selection in the session after disabling the plugin, the editor after re-enabling, a real save in the guest database, live limits of one tab and zero history, and stylesheet removal and re-registration.
-- Before terminating the first process, the test waits for the empty draft and its nonempty base in `session.json` and checks that the database still contains the base. A fresh process must show that empty edit as dirty, with the correct order, ID and saved database body. This tests a **completed checkpoint**, not a kill before the debounce, a graceful quit or power-loss durability.
-- Each configuration ran all four activation/teardown orders with Status Kanban 0.1.4, including opening a card, closing a tab on the board, using the remaining plugin and returning to one editor. The final conflict test takes a draft and saved base from the 0.1.0 fixture, substitutes a real guest ID and checks both the recovery row and the newer database body. This is a local conflict, not live synchronization.
+- Before killing the child, the test waits for the empty draft and nonempty base in `session.json` and checks the base in the database. A fresh process must load that base, restore the empty edit as dirty and retain tab order and identity. This tests a **completed checkpoint**, not power-loss durability.
+- Each configuration ran all four activation/teardown orders with Status Kanban 0.1.4, including opening a card, closing a tab on the board, using the remaining plugin and returning to one editor. The test substitutes a guest ID in a conflicting 0.1.0 fixture and checks the recovery row and newer saved body. A second case renames and changes an inactive note through `localDB.notes.put`, opens it, then deletes it through `remove`. The tab disappeared and the old draft and base remained in recovery. These are real local database events, not live synchronization.
+- The harness edits the document and calls Electron's `app.quit()` without waiting for the plugin debounce. Each process exited with code zero. The next launch found the edit in the editor and guest database in all 12 cases. Inkdrop itself saved it, so this does **not** establish that shutdown awaits plugin writes. Finally, `core:new-note`, keyboard input and first save kept one tab with the same note ID.
 
-Desktop itself can change state after the document first appears. In 6.2.0 the host reapplied a navigation selection at 100 ms. In 6.5.1 a pending blur saved a new edit shortly after a mode switch. The test lets these host actions settle before creating its selection and unsaved edit. An early Windows run also showed the restored empty editor without its dirty marker; the cause was not established. The final runs explicitly check both the saved base and dirty marker. Desktop still exposes Node. The separate Chromium test below exercises the Node-free case.
+**Why the dirty dot sometimes disappeared.** On Windows 6.1.5, a restart trace showed the restored empty edit marked dirty at 802 ms, a host save at 814 ms, database revision 2 at 820 ms and a clean tab at 835 ms. Reading the database confirmed the empty edit was saved. A late locator could miss the entire dirty interval. This reproduces the symptom seen earlier on Windows, where the database was not recorded. The test now observes the initial dirty state in the renderer, triggers blur and requires a save for that same ID, an empty database body and a clean tab. It also accounts for Desktop's delayed selection restore and blur after mode changes.
+
+## IPM installation and rollback
+
+**Local registry, real installers.** `test/registry.mjs` serves the original 0.1.0 archive and both candidates over HTTP on loopback. It assumes full version history with 0.2.0 listed as latest. With `--ipm`, each Desktop process uses its own IPM client with only the registry address redirected. It installs 0.1.0, checks the update offer, upgrades, checks that no further update is offered and exits. The harness verifies both downloads and client headers, compares every installed file against staging and starts the updated plugin in a fresh process. This exercises the installer, not the Preferences UI or an in-place hot upgrade.
+
+`test/ipm.mjs` separately ran the published IPM libraries 1.0.6, 1.1.3, 1.1.6 and 1.2.0 on both OSes. Each run made 31 archive downloads. The seven 6.x inputs (6.0.0 plus the six versions above) selected the matching release, accepted the matching pin, rejected the opposite pin without changing files and upgraded from 0.1.0. Versions 5.11.10 and 7.0.0 had no compatible release. The 6.4.0 → 6.5.1 client transition offered and installed 0.2.0. On return to 6.4.0 there was no downgrade offer, but direct update installed 0.1.1. A session fixture survived replacement and uninstall byte-for-byte. Development links resolved to the staged directory. These are version inputs, not additional Desktop runs.
+
+**Live registry, published packages only.** On Windows, IPM 1.2.0 installed the published Note Tabs 0.1.0 into temporary directories with host inputs 6.0.0, 6.4.0 and 6.5.1. Each entry matched the original download and no update was offered. As a split-release control, the same clients checked a Code Runner 0.1.0 manifest and received offers of 0.1.1, 0.1.1 and 0.2.0 respectively. This cannot establish how the service will handle unpublished Note Tabs versions.
 
 ## What was exercised
 
@@ -31,9 +40,11 @@ Run date: 2026-12-23. Node 22.18.0, npm 10.9.3, TypeScript 6.0.2, `@inkdropapp/t
 | `npm run test:coverage` | 55 rerun checks. c8: 84.27% lines, 90.03% branches, 96.05% functions. `tabs.ts` 97.86% lines, `session-store.ts` 98.83%, `tab-manager.ts` 90.19%. Browser executions are not included. |
 | `npm run test:mutation` | 58 deliberate faults, 58 killed (100% of this set), 0 surviving, 0 equivalent identified, 0 timed out, 0 uncovered. |
 | `npm run test:performance` | 3 passed: 0.1.0, modern and legacy. See timings below. |
-| `npm run test:soak` | 2 passed, 30 seconds per build. 874,368 actions, 6,831 reloads and 854 deliberately failed writes. Tracked resources returned from 17 to zero. |
+| `npm run test:soak` | 2 passed per OS, 30 seconds per build. Windows: 874,368 actions, 6,831 reloads and 854 deliberately failed writes. Linux: 2,143,616 actions, 16,747 reloads and 2,094 deliberately failed writes. Tracked resources returned from 17 to zero in every run. |
 
-The main gate ran 99 tests with the sibling, excluding coverage reruns, mutation trials, performance and soak. No tests in those runs failed or were skipped. The browser suite registers the four Kanban cases only when `KANBAN_PATH` is set. The CI workflow defines a read-only Windows/macOS/Linux gate and manual extended checks. It was not run remotely. The staged distributions have no runtime npm dependencies. `npm audit --omit=dev` reported zero findings. A full audit still reported five moderate development-tree findings involving `glob` and `minimatch` via Inkdrop types and c8. The suggested forced downgrade of the Inkdrop typings was not applied.
+The main gate passed all 99 tests on each OS with Status Kanban enabled. The four board cases run only when `KANBAN_PATH` is set. Coverage, mutation, performance and soak also passed separately on both systems. The CI workflow defines a read-only Windows/macOS/Linux gate and manual extended checks. It was not run remotely.
+
+The staged distributions have no runtime npm dependencies. `npm audit --omit=dev` reported zero findings. A full audit still reported five moderate development-tree findings involving `glob` and `minimatch` via Inkdrop types and c8. The suggested forced downgrade of the Inkdrop typings was not applied.
 
 ### Characterization and upgrades
 
@@ -71,7 +82,7 @@ Windows harness median/p95 milliseconds over 20 trials after one warm-up, 10 tab
 
 Flush and restore cost more. The new path verifies the temporary contents and replaces the primary rather than directly rewriting it, and checks for interrupted files on startup. The 1 KiB modern flush median was 6.34 ms versus 0.86 ms originally. The suite also ran 1, 10, 25, 50, 100 and 250 tabs, 100 KiB and 5 MiB documents, 10,000 switches and 10,000 open/close cycles per build. The 5 MiB body correctly exceeded the default cap. Post-GC heap increased by about 0.9 and 1.3 MiB in the short modern and legacy soaks respectively. This is not a long-term leak assessment.
 
-Offline `npm pack` and extraction yielded eight files each, byte-matched to an independent rebuild. Modern JS: 42,965 bytes, 27,881-byte archive. Legacy JS: 45,017 bytes, 28,463-byte archive. Archive sizes depend on npm and checkout line endings. The tests inspect manifest, dependencies, imports, entry and assets, then load each extracted plugin. These archives were not sent to IPM.
+Offline `npm pack` and extraction yielded eight files each, byte-matched to an independent rebuild. Modern JS: 42,965 bytes; legacy JS: 45,017 bytes. The final Windows npm archives were 28,027 and 28,607 bytes respectively. The Desktop upgrade runs used the same staging trees packed by IPM 1.2.0's `createTarball` method, 28,092 and 28,683 bytes. That local experiment exposed the private class with an in-memory export and invoked validation and packing only. No publishing or upload method ran. Archive sizes depend on the packer and checkout line endings.
 
 ## Reproduce locally
 
@@ -95,4 +106,13 @@ npm pack ./dist/modern --ignore-scripts --offline --pack-destination .amp/in/art
 node test/desktop.mjs 6.5.1 C:\lab\6.5.1\app\Inkdrop.exe
 ```
 
-On Linux, use the same archives and run e.g. `xvfb-run -a node test/desktop.mjs 6.4.0 /opt/Inkdrop/inkdrop` in an isolated environment. The harness checks the packaged entry, manifest, CSS, menus and keymap against the staged build. It removes its temporary profile on exit. Inkdrop 6.0/6.1, macOS, actual registry upgrades and downgrades, live sync, native menus and the forthcoming sandbox remain unverified. Follow the [release gates](migration.md#release-and-rollback-gates) before distribution.
+On Linux, use the same archives and run e.g. `xvfb-run -a node test/desktop.mjs 6.4.0 /opt/Inkdrop/inkdrop` in an isolated environment. The harness removes its temporary profile on exit. To repeat installer checks with the npm archives above, cache the published original and an IPM library first. The registry fixture checks the original archive's SHA-256. The test itself needs only loopback access.
+
+```powershell
+curl.exe -qfsSL https://api.inkdrop.app/v2/packages/note-tabs/versions/0.1.0/tarball -o .amp/in/original.tgz
+npm install --prefix .amp/in/ipm --no-save --ignore-scripts @inkdropapp/ipm@1.2.0
+node test/ipm.mjs .amp/in/ipm
+node test/desktop.mjs 6.5.1 C:\lab\6.5.1\app\Inkdrop.exe --ipm
+```
+
+**Remaining limits.** The official 6.0.0 Windows and Linux download URLs returned HTTP 403 and the available Flathub history stopped before that release. A 6.0.0 installer input does not verify that Desktop runtime. macOS, live account synchronization, the public rollout of the candidates and the future Node-disabled Desktop remain unverified. Current Desktop exposes Node. The separate Chromium runs tested the modern module without it. Follow the [release gates](migration.md#release-and-rollback-gates) before distribution.

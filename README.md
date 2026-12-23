@@ -17,7 +17,7 @@ Install **note-tabs** from Inkdrop's plugin preferences, then reload the app. Th
 | 6.0 through 6.4 | 0.1.1, legacy CommonJS | `dist/legacy/lib/legacy.cjs` |
 | 6.5 through 6.x | 0.2.0, native ES modules | `dist/modern/lib/index.js` |
 
-If you use the standalone CLI, **set `INKDROP_VERSION` to your actual Desktop version** before installing or updating. The CLI can default to 6.0.0 even on a newer machine. For example, on 6.5.1:
+Older versions of Inkdrop may hide Note Tabs in the Install list when the latest release requires a newer Desktop. If the plugin is missing, use the standalone CLI. **Set `INKDROP_VERSION` to your actual Desktop version** before installing or updating. The CLI can default to 6.0.0 even on a newer machine. For example, on 6.5.1:
 
 ```sh
 INKDROP_VERSION=6.5.1 ipm install note-tabs
@@ -28,7 +28,7 @@ $env:INKDROP_VERSION = '6.5.1'
 ipm install note-tabs
 ```
 
-Use one build at a time. Before updating, disabling, or downgrading, save important notes and back up the session files described below. Do not install the repository root on 6.0–6.4.
+Use one build at a time. Before updating, disabling, or downgrading, save important notes and back up the session files described below. After changing Desktop versions, update Note Tabs too. If you return to an older Desktop, reinstall the compatible build. Inkdrop won't offer a downgrade in the updates list. Do not install the repository root on 6.0–6.4.
 
 ## Usage
 
@@ -66,7 +66,7 @@ Default keybindings:
 
 ## Drafts and recovery
 
-A dot indicates an unsaved body, including an intentionally empty one. Note Tabs never asks Inkdrop to save a note. Inkdrop can still save when you navigate. **Save important work before quitting.** Draft recovery depends on your settings, available storage and how much time Inkdrop has before it exits.
+A dot indicates an unsaved body, including an intentionally empty one. Note Tabs never asks Inkdrop to save a note. Inkdrop can save restored edits when you switch notes, the editor loses focus or the app quits. The dot disappears after Inkdrop saves the edit. **Save important work before quitting.** Draft recovery depends on your settings, available storage and how much time Inkdrop has before it exits.
 
 The main window stores a local, **plain-text** session at `<userDataPath>/plugins/note-tabs/session.json` under Inkdrop's user data directory. This is separate from the installed package. It contains IDs, titles, notebook IDs, timestamps, modes and selections. Treat it and any adjacent `.tmp` or `.recovery` files as private. Don't attach them to a bug report.
 
